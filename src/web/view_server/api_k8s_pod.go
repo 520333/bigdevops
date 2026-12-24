@@ -666,26 +666,31 @@ type TerminalMessage struct {
 type TerminalSession struct {
 	wsConn   *websocket.Conn
 	sizeChan chan remotecommand.TerminalSize
+	pending  []byte // 一次没读完的输入，粘贴大段内容时会用到
 }
 
 func (t *TerminalSession) Read(p []byte) (int, error) {
-	_, message, err := t.wsConn.ReadMessage()
-	if err != nil {
-		return 0, err
-	}
-	var msg TerminalMessage
-	if err := json.Unmarshal(message, &msg); err == nil {
-		if msg.Op == "resize" && msg.Cols > 0 && msg.Rows > 0 {
-			t.sizeChan <- remotecommand.TerminalSize{Width: msg.Cols, Height: msg.Rows}
-			return 0, nil
+	if len(t.pending) == 0 {
+		_, message, err := t.wsConn.ReadMessage()
+		if err != nil {
+			return 0, err
 		}
-		if msg.Op == "stdin" || msg.Op == "" {
-			copy(p, []byte(msg.Data))
-			return len(msg.Data), nil
+		t.pending = message
+		var msg TerminalMessage
+		if err := json.Unmarshal(message, &msg); err == nil {
+			if msg.Op == "resize" && msg.Cols > 0 && msg.Rows > 0 {
+				t.pending = nil
+				t.sizeChan <- remotecommand.TerminalSize{Width: msg.Cols, Height: msg.Rows}
+				return 0, nil
+			}
+			if msg.Op == "stdin" || msg.Op == "" {
+				t.pending = []byte(msg.Data)
+			}
 		}
 	}
-	copy(p, message)
-	return len(message), nil
+	n := copy(p, t.pending)
+	t.pending = t.pending[n:]
+	return n, nil
 }
 
 func (t *TerminalSession) Write(p []byte) (int, error) {

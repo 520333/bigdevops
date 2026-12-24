@@ -114,6 +114,15 @@ func createMonitorPromScrapePool(c *gin.Context) {
 	// 获取当前用户ID
 	userName := c.MustGet(common.GIN_CTX_JWT_USER_NAME).(string)
 	dbUser, err := models.GetUserByUsername(userName)
+	for name, raw := range map[string]string{"远程写入地址": reqObj.RemoteWriteUrl, "远程读取地址": reqObj.RemoteReadUrl} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if _, err := common.ParseHttpURL(raw); err != nil {
+			common.ReqBadFailWithMessage(name+"不正确，请填写 http:// 或 https:// 开头的完整地址", c)
+			return
+		}
+	}
 	if reqObj.CheckInstanceIpExists() {
 		msg := "ip和其他采集池重复"
 		sc.Logger.Error(msg, zap.Error(err))
@@ -153,6 +162,15 @@ func updateMonitorPromScrapePool(c *gin.Context) {
 		sc.Logger.Error("解析更新采集池请求失败", zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
+	}
+	for name, raw := range map[string]string{"远程写入地址": reqObj.RemoteWriteUrl, "远程读取地址": reqObj.RemoteReadUrl} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if _, err := common.ParseHttpURL(raw); err != nil {
+			common.ReqBadFailWithMessage(name+"不正确，请填写 http:// 或 https:// 开头的完整地址", c)
+			return
+		}
 	}
 	if reqObj.CheckInstanceIpExists() {
 		msg := "ip和其他采集池重复"

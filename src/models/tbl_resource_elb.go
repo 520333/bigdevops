@@ -153,7 +153,7 @@ func GetResourceElbByDnsName(dnsName string) (*ResourceElb, error) {
 func GetResourceElbByIp(ip string) (*ResourceElb, error) {
 	var elb ResourceElb
 	// ELB 表中对应的字段也是 PublicIpAddresses 和 PrivateIpAddress
-	err := Db.Where("public_ip_addresses LIKE ? OR private_ip_address LIKE ?", "%"+ip+"%", "%"+ip+"%").First(&elb).Error
+	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).First(&elb).Error
 	if err != nil {
 		return nil, err
 	}

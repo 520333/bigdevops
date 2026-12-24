@@ -432,7 +432,8 @@ type K8sClusterNodeRequest struct {
 }
 type LabelK8sNodeRequest struct {
 	K8sClusterNodeRequest
-	Labels []string `json:"labels"` // k=v
+	Labels       []string `json:"labels"`       // k=v，值可以为空
+	RemoveLabels []string `json:"removeLabels"` // 要删除的标签名
 }
 type TaintK8sNodeRequest struct {
 	ClusterName string         `json:"clusterName" validate:"required"`
@@ -612,13 +613,12 @@ func labelK8sNodes(c *gin.Context) {
 				}
 			}
 
-			// 覆盖/新增/显式删除(v=="")
+			// 很多系统标签的值本来就是空的（如 node-role），空值不能当成删除
+			for _, k := range reqObj.RemoveLabels {
+				delete(kNode.Labels, k)
+			}
 			for k, v := range lm {
-				if v == "" {
-					delete(kNode.Labels, k)
-				} else {
-					kNode.Labels[k] = v
-				}
+				kNode.Labels[k] = v
 			}
 
 			_, err = kSet.CoreV1().Nodes().Update(ctx1, kNode, metav1.UpdateOptions{})

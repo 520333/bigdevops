@@ -124,15 +124,13 @@ func createApi(c *gin.Context) {
 	}
 
 	err = reqApi.CreateOne()
-	success, err := models.CasbinEnforcer.AddPolicy("super", reqApi.Path, reqApi.Method)
-	if err != nil || !success {
-		sc.Logger.Error("同步Casbin策略失败", zap.Error(err))
-		// 注意：这里仅仅打印日志，不让前端报错，因为 API 已经存入字典了
-	}
 	if err != nil {
 		sc.Logger.Error("创建Api错误", zap.Any("api", reqApi), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
+	}
+	if _, err = models.CasbinEnforcer.AddPolicy("super", reqApi.Path, reqApi.Method); err != nil {
+		sc.Logger.Error("同步Casbin策略失败", zap.Error(err))
 	}
 	common.OkWithMessage("创建成功", c)
 }
@@ -193,14 +191,18 @@ func updateApi(c *gin.Context) {
 	// 3. 同步更新 Casbin 策略
 	// 如果路径或方法发生了改变，才需要去更新 Casbin
 	if oldApi.Path != reqApi.Path || oldApi.Method != reqApi.Method {
-		oldPolicy := []string{"super", oldApi.Path, oldApi.Method}
-		newPolicy := []string{"super", reqApi.Path, reqApi.Method}
-
-		// 使用标准的 UpdatePolicy 替换规则
-		success, err := models.CasbinEnforcer.UpdatePolicy(oldPolicy, newPolicy)
-		if err != nil || !success {
-			sc.Logger.Error("同步更新Casbin策略失败", zap.Error(err))
-			// 仅打印日志
+		// 所有用到这个接口的角色都要更新，否则改完路径后只有超级管理员能用
+		policies, err := models.CasbinEnforcer.GetFilteredPolicy(1, oldApi.Path, oldApi.Method)
+		if err != nil {
+			sc.Logger.Error("查询Casbin策略失败", zap.Error(err))
+		}
+		for _, old := range policies {
+			if _, err = models.CasbinEnforcer.AddPolicy(old[0], reqApi.Path, reqApi.Method); err == nil {
+				_, err = models.CasbinEnforcer.RemovePolicy(old[0], oldApi.Path, oldApi.Method)
+			}
+			if err != nil {
+				sc.Logger.Error("同步更新Casbin策略失败", zap.String("角色", old[0]), zap.Error(err))
+			}
 		}
 	}
 	common.OkWithMessage("更新成功", c)

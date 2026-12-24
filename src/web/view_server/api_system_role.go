@@ -42,6 +42,25 @@ func getRoleListAll(c *gin.Context) {
 
 }
 
+// withParentMenus 只勾选了子菜单时补上各级父菜单，否则菜单显示不出来
+func withParentMenus(menus []*models.SystemMenu) []*models.SystemMenu {
+	has := make(map[int]bool, len(menus))
+	for _, m := range menus {
+		has[int(m.ID)] = true
+	}
+	for i := 0; i < len(menus); i++ {
+		pid := menus[i].Pid
+		if pid == 0 || has[pid] {
+			continue
+		}
+		has[pid] = true
+		if parent, err := models.GetMenuById(pid); err == nil {
+			menus = append(menus, parent)
+		}
+	}
+	return menus
+}
+
 // @Summary      创建系统角色
 // @Description  创建系统角色 接口
 // @Tags         system-role
@@ -79,7 +98,7 @@ func createRole(c *gin.Context) {
 		}
 		menus = append(menus, dbMenu)
 	}
-	reqRole.Menus = menus
+	reqRole.Menus = withParentMenus(menus)
 
 	// ================= 2. 处理 API 关联 (新增缺失的逻辑) =================
 	apis := make([]*models.SystemApi, 0)
@@ -98,6 +117,12 @@ func createRole(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("创建角色错误", zap.Any("角色", reqRole), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+
+	if err = models.SyncRolePolicies("", reqRole.RoleValue, apis); err != nil {
+		sc.Logger.Error("同步角色权限到Casbin失败", zap.String("角色", reqRole.RoleValue), zap.Error(err))
+		common.FailWithMessage("角色已创建，但接口权限没有生效，请编辑该角色重新保存一次", c)
 		return
 	}
 
@@ -131,14 +156,20 @@ func updateRole(c *gin.Context) {
 		}
 	}
 
-	_, err = models.GetRoleById(int(reqRole.ID))
+	oldRole, err := models.GetRoleById(int(reqRole.ID))
 	if err != nil {
 		sc.Logger.Error("根据id找角色错误", zap.Any("角色", reqRole), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
+	if reqRole.RoleValue == "" {
+		reqRole.RoleValue = oldRole.RoleValue
+	}
+	if oldRole.RoleValue == sc.SuperRoleName && (reqRole.Status == common.COMMON_STATUS_DISABLE || reqRole.RoleValue != oldRole.RoleValue) {
+		common.ReqBadFailWithMessage("超级管理员角色不能停用或改角色值", c)
+		return
+	}
 	menus := make([]*models.SystemMenu, 0)
-	menuIdMap := make(map[int]bool)
 	for _, menuId := range reqRole.MenuIds {
 		dbMenu, err := models.GetMenuById(menuId)
 		if err != nil {
@@ -148,7 +179,6 @@ func updateRole(c *gin.Context) {
 		}
 
 		menus = append(menus, dbMenu)
-		menuIdMap[int(dbMenu.ID)] = true
 	}
 
 	apis := make([]*models.SystemApi, 0)
@@ -165,17 +195,7 @@ func updateRole(c *gin.Context) {
 		apisIdMap[int(dbApi.ID)] = true
 	}
 
-	extraMenus := make([]*models.SystemMenu, 0)
-	for _, m := range menus {
-		if m.Pid != 0 && !menuIdMap[m.Pid] {
-			parent, err := models.GetMenuById(m.Pid)
-			if err == nil {
-				extraMenus = append(extraMenus, parent)
-				menuIdMap[m.Pid] = true // 防止重复添加同一个父 ID
-			}
-		}
-	}
-	menus = append(menus, extraMenus...)
+	menus = withParentMenus(menus)
 
 	// 更新
 	err = reqRole.UpdateMenus(menus)
@@ -192,24 +212,11 @@ func updateRole(c *gin.Context) {
 		return
 	}
 
-	models.CasbinEnforcer.RemoveFilteredPolicy(0, reqRole.RoleValue)
-
-	// 2. 将这次新勾选的 API 组装成 Casbin 需要的格式并批量添加
-	var rules [][]string
-	for _, api := range apis {
-		// Casbin 的标准策略格式: p, 角色名, 路径, 请求方法
-		rules = append(rules, []string{reqRole.RoleValue, api.Path, api.Method})
+	if err = models.SyncRolePolicies(oldRole.RoleValue, reqRole.RoleValue, apis); err != nil {
+		sc.Logger.Error("同步角色权限到Casbin失败", zap.String("角色", reqRole.RoleValue), zap.Error(err))
+		common.FailWithMessage("角色已保存，但接口权限没有生效，请重新保存一次", c)
+		return
 	}
-
-	// 3. 批量写入 Casbin
-	if len(rules) > 0 {
-		success, err := models.CasbinEnforcer.AddPolicies(rules)
-		if err != nil || !success {
-			sc.Logger.Error("同步角色权限到Casbin失败", zap.Error(err))
-			// 仅打印日志，不阻断正常返回
-		}
-	}
-	// ========================================================
 	common.OkWithMessage("更新成功", c)
 }
 
@@ -246,6 +253,14 @@ func setRoleStatus(c *gin.Context) {
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
+	if reqRole.Status != common.COMMON_STATUS_ENABLE && reqRole.Status != common.COMMON_STATUS_DISABLE {
+		common.ReqBadFailWithMessage("角色状态不正确", c)
+		return
+	}
+	if dbRole.RoleValue == sc.SuperRoleName && reqRole.Status == common.COMMON_STATUS_DISABLE {
+		common.ReqBadFailWithMessage("超级管理员角色不能停用", c)
+		return
+	}
 	dbRole.Status = reqRole.Status
 
 	// 更新
@@ -255,7 +270,7 @@ func setRoleStatus(c *gin.Context) {
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
-	common.OkWithMessage("创建成功", c)
+	common.OkWithMessage("更新成功", c)
 }
 
 // @Summary      删除系统角色
@@ -278,11 +293,18 @@ func deleteRole(c *gin.Context) {
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
+	if dbRole.RoleValue == sc.SuperRoleName {
+		common.ReqBadFailWithMessage("超级管理员角色不能删除", c)
+		return
+	}
 	err = dbRole.DeleteOne()
 	if err != nil {
 		sc.Logger.Error("删除角色错误", zap.Any("角色", id), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
+	}
+	if err = models.SyncRolePolicies(dbRole.RoleValue, "", nil); err != nil {
+		sc.Logger.Error("清理角色的Casbin权限失败", zap.String("角色", dbRole.RoleValue), zap.Error(err))
 	}
 	common.OkWithMessage("删除成功", c)
 }

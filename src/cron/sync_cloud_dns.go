@@ -59,6 +59,7 @@ func (cm *CronManager) RunSyncCloudResourceDns(ctx context.Context) {
 		if len(domains) == 0 {
 			allDomains, err := cm.GetAllGodaddyDomains()
 			if err != nil {
+				cm.markFetchFailed(allDns)
 				cm.Sc.Logger.Error("【GoDaddy】自动获取全量域名列表失败", zap.Error(err))
 			} else {
 				domains = allDomains
@@ -137,6 +138,7 @@ func (cm *CronManager) RunSyncOneDomainGodaddy(domain string, allDns *sync.Map) 
 		Get(fmt.Sprintf("https://api.godaddy.com/v1/domains/%s/records", domain))
 
 	if err != nil || resp.IsError() {
+		cm.markFetchFailed(allDns)
 		cm.Sc.Logger.Error("同步 GoDaddy 记录失败", zap.String("domain", domain), zap.Error(err))
 		return
 	}
@@ -234,6 +236,9 @@ func (cm *CronManager) RunSyncCloudResourceDnsToDb(allDns *sync.Map, dbUidHashM 
 		}
 	}
 
+	if cm.takeFetchFailed(allDns) {
+		toDelUids = nil
+	}
 	for _, uid := range toDelUids {
 		parts := strings.Split(uid, "-")
 		if len(parts) == 3 {

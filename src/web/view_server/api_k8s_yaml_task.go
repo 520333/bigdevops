@@ -276,12 +276,10 @@ func applyK8sYamlTaskOne(c *gin.Context) {
 	// 拼接yaml变量 拿到kSet apply执行
 	yamlString := dbTemplate.Content
 	for _, kv := range dbObj.Variables {
-		kvs := strings.Split(kv, "=")
-		if len(kvs) != 2 {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
 			continue
 		}
-		k := kvs[0]
-		v := kvs[1]
 		yamlString = strings.ReplaceAll(yamlString, k, v)
 	}
 

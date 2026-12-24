@@ -35,8 +35,8 @@ func NextFlowStep(nodes []WorkOrderFlowNode, from int) (status, handler string) 
 // WorkOrderHandlerNames 流程节点里能代表这个用户的写法：用户名，或所属的角色名
 func WorkOrderHandlerNames(user *SystemUser) []string {
 	names := []string{"用户@" + user.Username, user.Username}
-	for _, role := range user.Roles {
-		if role != nil && role.RoleName != "" {
+	for _, role := range user.ActiveRoles() {
+		if role.RoleName != "" {
 			names = append(names, "组@"+role.RoleName, role.RoleName)
 		}
 	}

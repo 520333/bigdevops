@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -100,6 +101,18 @@ func GenJsonString(str string) string {
 	return string(data)
 }
 
+// ParseHttpURL 解析 http/https 地址，必须带主机名
+func ParseHttpURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("地址要以 http:// 或 https:// 开头，并包含主机名")
+	}
+	return u, nil
+}
+
 func GenKvStringByMap(m map[string]string) string {
 	res := ""
 	for k, v := range m {
@@ -111,11 +124,12 @@ func GenKvStringByMap(m map[string]string) string {
 func GenMapByKvString(kvs []string) map[string]string {
 	m := map[string]string{}
 	for _, kv := range kvs {
-		res := strings.Split(kv, "=")
-		if len(res) != 2 {
+		// 只按第一个等号切分，值里可以再有等号
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
 			continue
 		}
-		m[res[0]] = res[1]
+		m[k] = v
 	}
 	return m
 }

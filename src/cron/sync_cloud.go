@@ -129,3 +129,17 @@ func MockDescribeInstancesResponse(allEcs *sync.Map) {
 		allEcs.Store(ecsOne.InstanceId, ecsOne)
 	}
 }
+
+// markFetchFailed 记录本轮有账号没拉取完整
+func (cm *CronManager) markFetchFailed(all *sync.Map) {
+	cm.fetchFailed.Store(all, true)
+}
+
+// takeFetchFailed 本轮是否有拉取失败。失败时缺少的资源不一定真的没了，不能删除本地记录
+func (cm *CronManager) takeFetchFailed(all *sync.Map) bool {
+	_, failed := cm.fetchFailed.LoadAndDelete(all)
+	if failed {
+		cm.Sc.Logger.Warn("云资源没有拉取完整，本轮不删除本地记录")
+	}
+	return failed
+}

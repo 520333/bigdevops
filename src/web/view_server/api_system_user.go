@@ -165,7 +165,7 @@ func getPermCode(c *gin.Context) {
 	permSet := make(map[string]bool) // 使用 map 进行权限去重（防止多个角色拥有相同的 API）
 
 	// 3. 遍历用户拥有的所有角色
-	for _, role := range dbUser.Roles {
+	for _, role := range dbUser.ActiveRoles() {
 
 		// ================= 超级管理员特权 =================
 		if role.RoleValue == "super" {

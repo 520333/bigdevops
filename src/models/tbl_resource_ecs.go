@@ -134,7 +134,7 @@ func UpdateEcsHeartbeatByIp(ip string) error {
 	}
 	now := time.Now()
 	return Db.Model(&ResourceEcs{}).
-		Where("vendor = ? AND (private_ip_address LIKE ? OR private_ip_address LIKE ?)", "self", "%\""+ip+"\"%", "%"+ip+"%").
+		Where("vendor = ?", "self").Where(whereIP(ip, "private_ip_address")).
 		Updates(map[string]interface{}{
 			"last_heartbeat_time": &now,
 			"status":              "Running",
@@ -181,9 +181,7 @@ func GetResourceEcsUidAndHash() (map[string]string, error) {
 
 func GetResourceEcsByIp(ip string) (*ResourceEcs, error) {
 	var ecs ResourceEcs
-	// 使用 LIKE 匹配，确保不管 IP 是单独存在还是在列表中都能被查到
-	// 同时也搜索私网 IP 和公网 IP
-	err := Db.Where("public_ip_addresses LIKE ? OR private_ip_address LIKE ?", "%"+ip+"%", "%"+ip+"%").First(&ecs).Error
+	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).First(&ecs).Error
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +201,7 @@ func GetResourceEcsBySnOrIP(sn string, ip string) (*ResourceEcs, error) {
 
 	// 2. 如果 sn 未命中且 ip 不为空，按内网IP/公网IP检索 (防空IP误匹配)
 	if ip != "" {
-		err := Db.Where("private_ip_address LIKE ? OR public_ip_addresses LIKE ?", "%"+ip+"%", "%"+ip+"%").First(&ecs).Error
+		err := Db.Where(whereIP(ip, "private_ip_address", "public_ip_addresses")).First(&ecs).Error
 		if err == nil {
 			return &ecs, nil
 		}

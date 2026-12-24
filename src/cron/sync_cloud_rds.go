@@ -35,7 +35,9 @@ func (cm *CronManager) RunSyncCloudResourceRds(ctx context.Context) {
 
 	dbUidHashM, err := models.GetResourceRdsUidAndHash()
 	if err != nil {
-		cm.Sc.Logger.Error("获取本地RDS Hash失败", zap.Error(err))
+		cm.Sc.Logger.Error("获取本地RDS Hash失败，本轮不同步", zap.Error(err))
+		cm.SetRdsSynced(true)
+		return
 	}
 
 	allRds := &sync.Map{}
@@ -116,6 +118,9 @@ func (cm *CronManager) RunSyncCloudResourceRds(ctx context.Context) {
 		}
 	}
 
+	if cm.takeFetchFailed(allRds) {
+		toDelUids = nil
+	}
 	for _, uid := range toDelUids {
 		dbObj, err := models.GetResourceRdsByInstanceId(uid) // 需在models实现该方法
 		if err == nil && dbObj != nil {
@@ -203,6 +208,9 @@ func (cm *CronManager) RunSyncOneCloudRdsAli(alic *config.AliCloud, allRds *sync
 		req.PageSize = requests.NewInteger(100)
 
 		if resp, err := rdsClient.DescribeDBInstances(req); err == nil {
+			if resp.TotalRecordCount > len(resp.Items.DBInstance) {
+				cm.markFetchFailed(allRds)
+			}
 			for _, item := range resp.Items.DBInstance {
 
 				// 💡 新增逻辑：单独查询该实例的连接地址和端口
@@ -237,8 +245,12 @@ func (cm *CronManager) RunSyncOneCloudRdsAli(alic *config.AliCloud, allRds *sync
 				allRds.Store(dbRds.DBInstanceId, dbRds)
 			}
 		} else {
+			cm.markFetchFailed(allRds)
 			cm.Sc.Logger.Error("查询阿里云 RDS 失败", zap.Error(err), zap.String("region", alic.RegionId))
 		}
+	} else {
+		cm.markFetchFailed(allRds)
+		cm.Sc.Logger.Error("初始化阿里云 RDS Client 失败", zap.Error(err))
 	}
 }
 
@@ -297,6 +309,7 @@ func (cm *CronManager) RunSyncOneCloudRdsAws(ctx context.Context, awsConf *confi
 		awsConfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(awsConf.AccessKeyId, awsConf.SecretAccessKey, "")),
 	)
 	if err != nil {
+		cm.markFetchFailed(allRds)
 		cm.Sc.Logger.Error("AWS Config失败", zap.Error(err))
 		return
 	}
@@ -315,6 +328,7 @@ func (cm *CronManager) RunSyncOneCloudRdsAws(ctx context.Context, awsConf *confi
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
+			cm.markFetchFailed(allRds)
 			cm.Sc.Logger.Error("AWS RDS 查询失败", zap.Error(err))
 			break
 		}

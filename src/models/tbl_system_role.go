@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bigdevops/src/common"
 	"fmt"
 
 	"gorm.io/gorm"
@@ -19,6 +20,46 @@ type SystemRole struct {
 	Apis      []*SystemApi  `json:"apis,omitempty" gorm:"many2many:system_role_apis"`
 	MenuIds   []int         `json:"menuIds,omitempty" gorm:"-"`
 	ApiIds    []int         `json:"apiIds,omitempty" gorm:"-"`
+}
+
+// ActiveRoles 用户当前生效的角色，停用的角色不带来任何权限
+func (obj *SystemUser) ActiveRoles() []*SystemRole {
+	roles := make([]*SystemRole, 0, len(obj.Roles))
+	for _, role := range obj.Roles {
+		if role != nil && role.Status != common.COMMON_STATUS_DISABLE {
+			roles = append(roles, role)
+		}
+	}
+	return roles
+}
+
+// SyncRolePolicies 把角色的接口权限写进 casbin，oldRoleValue 是改名前的角色值
+func SyncRolePolicies(oldRoleValue, roleValue string, apis []*SystemApi) error {
+	for _, value := range []string{oldRoleValue, roleValue} {
+		if value == "" {
+			continue
+		}
+		if _, err := CasbinEnforcer.RemoveFilteredPolicy(0, value); err != nil {
+			return err
+		}
+	}
+	// 重复的规则会让整批添加失败，先去重
+	seen := map[string]bool{}
+	var rules [][]string
+	for _, api := range apis {
+		if key := api.Method + " " + api.Path; api.Path != "" && !seen[key] {
+			seen[key] = true
+			rules = append(rules, []string{roleValue, api.Path, api.Method})
+		}
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	ok, err := CasbinEnforcer.AddPolicies(rules)
+	if err == nil && !ok {
+		err = fmt.Errorf("权限规则没有写入")
+	}
+	return err
 }
 
 func GetRoleAll() (roles []*SystemRole, err error) {

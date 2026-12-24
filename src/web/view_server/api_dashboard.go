@@ -156,7 +156,7 @@ func dashboardOverview(user *models.SystemUser, superRole string, jobs func() *g
 		BuildSyncedAt: models.GetJenkinsBuildSyncedAt(),
 	}
 	flowNodes := []string{fmt.Sprintf("用户@%s", user.Username), user.Username}
-	for _, r := range user.Roles {
+	for _, r := range user.ActiveRoles() {
 		if r.RoleValue == "ops" || r.RoleValue == "k8s_admin" {
 			resp.IsAdmin = true
 		}

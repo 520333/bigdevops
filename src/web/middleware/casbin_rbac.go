@@ -27,7 +27,7 @@ func CasBinRbacMiddleware() gin.HandlerFunc {
 		method := c.Request.Method
 
 		pass := false
-		for _, role := range dbUser.Roles {
+		for _, role := range dbUser.ActiveRoles() {
 			role := role
 			ok, err := models.CasBinCheckPermission(role.RoleValue, path, method)
 			if err != nil {

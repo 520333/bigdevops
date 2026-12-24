@@ -56,11 +56,14 @@ func ServerStartGin(sc *config.ServerConfig, mc *cache.MonitorCache, kc *cache.K
 	// 配置路由
 	view_server.ConfigRouter(r)
 	s := &http.Server{
-		Addr:           sc.HttpAddr,
-		Handler:        r,
-		ReadTimeout:    time.Second * 5,
-		WriteTimeout:   time.Second * 30,
-		MaxHeaderBytes: 1 << 20,
+		Addr:    sc.HttpAddr,
+		Handler: r,
+		// 上传制品、Pod 文件和拉取大日志都比较久，整体时间放宽，只对请求头限制得紧一些
+		ReadHeaderTimeout: time.Second * 10,
+		ReadTimeout:       time.Minute * 10,
+		WriteTimeout:      time.Minute * 10,
+		IdleTimeout:       time.Minute * 2,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	return s.ListenAndServe()

@@ -12,6 +12,7 @@ type CronManager struct {
 	ElbLastSyncFinished bool
 	RdsLastSyncFinished bool
 	DnsLastSyncFinished bool
+	fetchFailed         sync.Map // 本轮没有拉取完整的资源集合
 	sync.RWMutex
 }
 

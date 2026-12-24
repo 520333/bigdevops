@@ -281,26 +281,23 @@ func (mc *MonitorCache) GeneratePrometheusMainConfigYamlOnePool(pool *models.Mon
 		ScrapeTimeout:  GenPromModeDuration(pool.ScrapeTimeout),
 	}
 	// 拼接externalLabels
-	externalLabels := []string{}
-	for _, i := range externalLabels {
-		kvs := strings.Split(i, "=")
-		if len(kvs) != 2 {
-			continue
+	externalLabels := map[string]string{}
+	for k, v := range common.GenMapByKvString(pool.ExternalLabels) {
+		// 标签名不合法会让 Prometheus 拒绝整份配置
+		if k = strings.TrimSpace(k); pmodel.LabelName(k).IsValidLegacy() {
+			externalLabels[k] = strings.TrimSpace(v)
 		}
-		k := kvs[0]
-		v := kvs[1]
-		externalLabels = append(externalLabels, k, v)
 	}
-	if len(externalLabels) > 0 && len(externalLabels)%2 == 0 {
-		gc.ExternalLabels = labels.FromStrings(externalLabels...)
+	if len(externalLabels) > 0 {
+		gc.ExternalLabels = labels.FromMap(externalLabels)
 	}
 	all := ppc.Config{}
 	all.GlobalConfig = gc
 
 	// 拼接remote_write：只有填了才生成，没填时不会出现 remote_write 段
-	if strings.TrimSpace(pool.RemoteWriteUrl) != "" {
+	if remoteURL := mc.parseRemoteURL(pool, pool.RemoteWriteUrl); remoteURL != nil {
 		all.RemoteWriteConfigs = []*ppc.RemoteWriteConfig{{
-			URL:           mustParseURL(pool.RemoteWriteUrl),
+			URL:           remoteURL,
 			RemoteTimeout: GenPromModeDuration(pool.ScrapeTimeout),
 		}}
 	}
@@ -312,9 +309,9 @@ func (mc *MonitorCache) GeneratePrometheusMainConfigYamlOnePool(pool *models.Mon
 	switch pool.SupperAlert {
 	case common.GORM_ENABLE_RES_YES:
 		// 拼接remote_read：只有填了才生成，没填时不会出现 remote_read 段
-		if strings.TrimSpace(pool.RemoteReadUrl) != "" {
+		if remoteURL := mc.parseRemoteURL(pool, pool.RemoteReadUrl); remoteURL != nil {
 			all.RemoteReadConfigs = []*ppc.RemoteReadConfig{{
-				URL:           mustParseURL(pool.RemoteReadUrl),
+				URL:           remoteURL,
 				RemoteTimeout: GenPromModeDuration(pool.RemoteTimeoutSeconds),
 			}}
 		}
@@ -518,10 +515,15 @@ func (mc *MonitorCache) GeneratePrometheusScrapeConfigYamlOnePool(pool *models.M
 	return scrapeConfigs
 }
 
-func mustParseURL(u string) *pcc.URL {
-	parsed, err := url.Parse(u)
+// parseRemoteURL 解析远程读写地址，没填或写错时返回 nil 跳过这一段，不影响其他采集池
+func (mc *MonitorCache) parseRemoteURL(pool *models.MonitorPromScrapePool, raw string) *pcc.URL {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parsed, err := common.ParseHttpURL(raw)
 	if err != nil {
-		panic(err)
+		mc.Sc.Logger.Error("采集池的远程读写地址不正确，已跳过", zap.String("采集池", pool.Name), zap.Error(err))
+		return nil
 	}
 	return &pcc.URL{URL: parsed}
 }

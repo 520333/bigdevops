@@ -40,7 +40,9 @@ func (cm *CronManager) RunSyncCloudResourceElb(ctx context.Context) {
 	// 获取本地的uid对应的hashM (需要您在 models 中实现这个方法)
 	dbUidHashM, err := models.GetResourceLbUidAndHash()
 	if err != nil {
-		cm.Sc.Logger.Error("获取本地ELB Hash失败", zap.Error(err))
+		cm.Sc.Logger.Error("获取本地ELB Hash失败，本轮不同步", zap.Error(err))
+		cm.SetElbSynced(true)
+		return
 	}
 	if dbUidHashM == nil {
 		dbUidHashM = make(map[string]string)
@@ -133,6 +135,9 @@ func (cm *CronManager) RunSyncCloudResourceElb(ctx context.Context) {
 	}
 
 	// 删除
+	if cm.takeFetchFailed(allElb) {
+		toDelUids = nil
+	}
 	for _, uid := range toDelUids {
 		dbObj, err := models.GetResourceLbByInstanceId(uid)
 		if err != nil || dbObj == nil {
@@ -243,6 +248,9 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 		req.Scheme = "https"
 		req.PageSize = requests.NewInteger(100) // 默认拉取最多100条
 		if resp, err := slbClient.DescribeLoadBalancers(req); err == nil {
+			if resp.TotalCount > len(resp.LoadBalancers.LoadBalancer) {
+				cm.markFetchFailed(allElb)
+			}
 			for _, item := range resp.LoadBalancers.LoadBalancer {
 				dbLb := cm.ConvertSlbCloudAli(item, alic.AccountName, realAccountId)
 				if dbLb != nil {
@@ -250,8 +258,12 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 				}
 			}
 		} else {
+			cm.markFetchFailed(allElb)
 			cm.Sc.Logger.Error("查询阿里云 CLB 失败", zap.Error(err), zap.String("region", alic.RegionId))
 		}
+	} else {
+		cm.markFetchFailed(allElb)
+		cm.Sc.Logger.Error("初始化阿里云负载均衡 Client 失败", zap.Error(err))
 	}
 
 	// --- 3. 同步应用型 ALB ---
@@ -260,6 +272,9 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 		req.Scheme = "https"
 		req.MaxResults = requests.NewInteger(100)
 		if resp, err := albClient.ListLoadBalancers(req); err == nil {
+			if resp.NextToken != "" {
+				cm.markFetchFailed(allElb)
+			}
 			for _, item := range resp.LoadBalancers {
 				// 👈 注意这里，加上了 alic.RegionId 作为第四个参数
 				dbLb := cm.ConvertAlbCloudAli(item, alic.AccountName, realAccountId)
@@ -268,8 +283,12 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 				}
 			}
 		} else {
+			cm.markFetchFailed(allElb)
 			cm.Sc.Logger.Error("查询阿里云 ALB 失败", zap.Error(err), zap.String("region", alic.RegionId))
 		}
+	} else {
+		cm.markFetchFailed(allElb)
+		cm.Sc.Logger.Error("初始化阿里云负载均衡 Client 失败", zap.Error(err))
 	}
 
 	// --- 4. 同步网络型 NLB ---
@@ -278,6 +297,9 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 		req.Scheme = "https"
 		req.MaxResults = requests.NewInteger(100)
 		if resp, err := nlbClient.ListLoadBalancers(req); err == nil {
+			if resp.NextToken != "" {
+				cm.markFetchFailed(allElb)
+			}
 			for _, item := range resp.LoadBalancers {
 				dbLb := cm.ConvertNlbCloudAli(item, alic.AccountName, realAccountId)
 				if dbLb != nil {
@@ -285,8 +307,12 @@ func (cm *CronManager) RunSyncOneCloudElbAli(alic *config.AliCloud, allElb *sync
 				}
 			}
 		} else {
+			cm.markFetchFailed(allElb)
 			cm.Sc.Logger.Error("查询阿里云 NLB 失败", zap.Error(err), zap.String("region", alic.RegionId))
 		}
+	} else {
+		cm.markFetchFailed(allElb)
+		cm.Sc.Logger.Error("初始化阿里云负载均衡 Client 失败", zap.Error(err))
 	}
 
 }
@@ -377,6 +403,7 @@ func (cm *CronManager) RunSyncOneCloudElbAws(ctx context.Context, awsConf *confi
 		awsConfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(awsConf.AccessKeyId, awsConf.SecretAccessKey, "")),
 	)
 	if err != nil {
+		cm.markFetchFailed(allElb)
 		cm.Sc.Logger.Error("AWS Config失败", zap.Error(err))
 		return
 	}
@@ -395,6 +422,7 @@ func (cm *CronManager) RunSyncOneCloudElbAws(ctx context.Context, awsConf *confi
 	for paginatorV1.HasMorePages() {
 		page, err := paginatorV1.NextPage(ctx)
 		if err != nil {
+			cm.markFetchFailed(allElb)
 			cm.Sc.Logger.Error("AWS ELB v1 查询失败", zap.Error(err))
 			break
 		}
@@ -412,6 +440,7 @@ func (cm *CronManager) RunSyncOneCloudElbAws(ctx context.Context, awsConf *confi
 	for paginatorV2.HasMorePages() {
 		page, err := paginatorV2.NextPage(ctx)
 		if err != nil {
+			cm.markFetchFailed(allElb)
 			cm.Sc.Logger.Error("AWS ELB v2 查询失败", zap.Error(err))
 			break
 		}

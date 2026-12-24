@@ -105,7 +105,7 @@ func (s *JobExecServer) TaskReport(ctx context.Context, in *pbms.TaskReportReque
 			Account:            task.Account,
 			Args:               task.Args,
 			Action:             action,
-			Lang:               task.Lang,
+			Lang:               execLang(task.Lang),
 		}
 		finalTasks = append(finalTasks, pt)
 		if action == common.AGENT_TASK_ACTION_KILL {
@@ -152,4 +152,12 @@ func (s *JobExecServer) assignAction(taskID uint, ip string) (action string, ok 
 		}
 	}
 	return "", false
+}
+
+// execLang 以前页面上选 ansible 会存成 yaml，Agent 不认识就当成 shell 执行
+func execLang(lang string) string {
+	if lang == "yaml" {
+		return common.AGENT_TASK_EXEC_ANSIBLE
+	}
+	return lang
 }

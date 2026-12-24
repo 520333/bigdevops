@@ -162,7 +162,7 @@ func streeNodeOpsAdminPermissionCheck(node *models.StreeNode, c *gin.Context) (b
 	}
 
 	isSuper := false
-	for _, role := range reqUser.Roles {
+	for _, role := range reqUser.ActiveRoles() {
 		if role.RoleValue == sc.SuperRoleName {
 			isSuper = true
 			break

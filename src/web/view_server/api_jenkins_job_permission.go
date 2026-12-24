@@ -155,7 +155,7 @@ func getJobProjectOptions(c *gin.Context) {
 	}
 
 	var roleIDs []uint
-	for _, r := range currentUser.Roles {
+	for _, r := range currentUser.ActiveRoles() {
 		if r != nil && r.ID > 0 {
 			roleIDs = append(roleIDs, r.ID)
 		}

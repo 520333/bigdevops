@@ -35,7 +35,9 @@ func (cm *CronManager) RunSyncCloudResourceEcs(ctx context.Context) {
 	// 获取本地的uid对应的hashM
 	dbUidHashM, err := models.GetResourceEcsUidAndHash()
 	if err != nil {
-		cm.Sc.Logger.Error("", zap.Error(err))
+		cm.Sc.Logger.Error("获取本地ECS Hash失败，本轮不同步", zap.Error(err))
+		cm.SetEcsSynced(true)
+		return
 	}
 	// 多个账号
 	allEcs := &sync.Map{}
@@ -139,6 +141,9 @@ func (cm *CronManager) RunSyncCloudResourceEcs(ctx context.Context) {
 		suModNum++
 	}
 	// 删除
+	if cm.takeFetchFailed(allEcs) {
+		toDelUids = nil
+	}
 	for _, uid := range toDelUids {
 		dbObj, err := models.GetResourceEcsByInstanceId(uid)
 		if err != nil {
@@ -318,6 +323,7 @@ func (cm *CronManager) RunSyncOneCloudEcsAli(alic *config.AliCloud, allEcs *sync
 		alic.AccessKeySecret,
 	)
 	if err != nil {
+		cm.markFetchFailed(allEcs)
 		cm.Sc.Logger.Error("初始化 ecs client 错误:",
 			zap.Error(err),
 			zap.Any("RegionId", alic.RegionId),
@@ -383,11 +389,11 @@ func (cm *CronManager) RunSyncOneCloudEcsAli(alic *config.AliCloud, allEcs *sync
 	resp, err := client.DescribeInstances(request)
 
 	if err != nil {
+		cm.markFetchFailed(allEcs)
 		cm.Sc.Logger.Error("ECS DescribeInstances错误:",
 			zap.Error(err),
 			zap.Any("RegionId", alic.RegionId),
 			zap.Any("AccessKeyId", alic.AccessKeyId),
-			zap.Any("AccessKeySecret", alic.AccessKeySecret),
 		)
 		return
 	}
@@ -397,6 +403,9 @@ func (cm *CronManager) RunSyncOneCloudEcsAli(alic *config.AliCloud, allEcs *sync
 		zap.String("accountId", realAccountId),
 	)
 	cloudIns := resp.Instances
+	if resp.TotalCount > len(cloudIns.Instance) {
+		cm.markFetchFailed(allEcs) // 一次最多取 100 台，没取全时不能删除本地记录
+	}
 	//for _, ins := range cloudIns.Instance {
 	//	// 做sdk中的ecs结构转换为db中的
 	//	dbIns := cm.ConvertEcsCloudAli(ins)
@@ -554,6 +563,7 @@ func (cm *CronManager) RunSyncOneCloudEc2Aws(ctx context.Context, awsConf *confi
 		awsConfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(awsConf.AccessKeyId, awsConf.SecretAccessKey, "")),
 	)
 	if err != nil {
+		cm.markFetchFailed(allEcs)
 		cm.Sc.Logger.Error("初始化 AWS EC2 Client 错误:", zap.Error(err))
 		return
 	}
@@ -596,6 +606,7 @@ func (cm *CronManager) RunSyncOneCloudEc2Aws(ctx context.Context, awsConf *confi
 	for insPaginator.HasMorePages() {
 		insPage, err := insPaginator.NextPage(ctx)
 		if err != nil {
+			cm.markFetchFailed(allEcs)
 			cm.Sc.Logger.Error("EC2 DescribeInstances 错误:", zap.Any("账号", awsConf.AccountName), zap.Error(err))
 			return
 		}

@@ -634,6 +634,15 @@ var (
 }`
 )
 
+// alertLocation 时区名写错或系统没有时区数据时用东八区
+func alertLocation(name string) *time.Location {
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}
+
 func (ac *AlertCache) GenerateFeiShuCardMsgOneAlert(alert template.Alert, event *models.MonitorAlertManagerEvent, rule *models.MonitorPromAlertRule, sendGroup *models.MonitorAlertManagerSendGroup) {
 	if ac.Sc.ImC == nil || ac.Sc.ImC.FeiShu == nil || !ac.Sc.ImC.FeiShu.Enabled {
 		return
@@ -643,7 +652,7 @@ func (ac *AlertCache) GenerateFeiShuCardMsgOneAlert(alert template.Alert, event 
 	if locName == "" {
 		locName = "Asia/Shanghai"
 	}
-	loc, _ := time.LoadLocation(locName)
+	loc := alertLocation(locName)
 
 	// 告警标题
 	alertHeader := fmt.Sprintf("[触发次数:%d]告警标题:%s 当前值 %s",
@@ -688,8 +697,10 @@ func (ac *AlertCache) GenerateFeiShuCardMsgOneAlert(alert template.Alert, event 
 	yuanshiRen := ""
 	//user := "b75ag4g4"
 	onDutyGroup := ac.GetOnDutyGroupById(sendGroup.OnDutyGroupId)
+	onDutyGroupName := "未设置"
 	onDutyGroupUrl := fmt.Sprintf("%s/%s?id=%v", ac.Sc.FrontDomain, "monitor/onduty/detail", sendGroup.ID)
 	if onDutyGroup != nil {
+		onDutyGroupName = onDutyGroup.Name
 		onDutyGroup.FillToDayOndutyUser()
 		if onDutyGroup.ToDayOnDutyUser != nil {
 			yuanshiRen = onDutyGroup.ToDayOnDutyUser.RealName
@@ -736,7 +747,7 @@ func (ac *AlertCache) GenerateFeiShuCardMsgOneAlert(alert template.Alert, event 
 			)
 			// 群里at人变化
 			msgOnduty = fmt.Sprintf("**👥值班组 [%s](%s)**\\n 告警升级人:%s",
-				onDutyGroup.Name,
+				onDutyGroupName,
 				onDutyGroupUrl,
 				upgredeUserAtIds,
 			)
@@ -747,7 +758,7 @@ func (ac *AlertCache) GenerateFeiShuCardMsgOneAlert(alert template.Alert, event 
 	// 判断认领：
 	if event.ReLingUser != nil {
 		msgOnduty = fmt.Sprintf("**👥值班组 [%s](%s)**\\n 认领人:%s user_id=%s<at id=%s></at>",
-			onDutyGroup.Name,
+			onDutyGroupName,
 			onDutyGroupUrl,
 			event.ReLingUser.RealName,
 			event.ReLingUser.FeiShuUserId,
@@ -859,7 +870,7 @@ func (ac *AlertCache) GenerateDingTalkMarkdownMsgOneAlert(alert template.Alert, 
 	if locName == "" {
 		locName = "Asia/Shanghai"
 	}
-	loc, _ := time.LoadLocation(locName)
+	loc := alertLocation(locName)
 
 	status := alert.Status
 	startLocal := alert.StartsAt.In(loc).Format("2006-01-02 15:04:05")

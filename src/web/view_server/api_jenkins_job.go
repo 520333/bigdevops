@@ -1487,14 +1487,9 @@ func triggerJenkinsBuild(c *gin.Context) {
 	updates["last_build_time"] = &now
 	// 尝试快速短轮询（300ms x 6次），尽量在首次响应时直接拿到真实构建号
 	for i := 0; i < 6; i++ {
-		build, _ := client.GetBuildFromQueueID(ctx, job, queueID)
-		if build != nil {
-			buildNumber = build.GetBuildNumber()
+		if item, err := getJenkinsQueueItem(ctx, client, queueID); err == nil && item.Executable.Number > 0 {
+			buildNumber = item.Executable.Number
 			updates["count"] = buildNumber
-			t := build.GetTimestamp()
-			if !t.IsZero() {
-				updates["last_build_time"] = &t
-			}
 			break
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -1523,8 +1518,36 @@ type stopBuildReq struct {
 	InstanceID  uint   `json:"instanceId"`
 	JobName     string `json:"jobName"`
 	BuildNumber int64  `json:"buildNumber"`
+	QueueID     int64  `json:"queueId"` // 还在排队、没有构建号时传
 	Folder      string `json:"folder"`
 	ProjectName string `json:"projectName"`
+}
+
+type jenkinsQueueItem struct {
+	Cancelled bool `json:"cancelled"`
+	Expired   bool `json:"-"` // 开始执行约 5 分钟后，Jenkins 会清掉排队记录
+	Task      struct {
+		URL string `json:"url"`
+	} `json:"task"`
+	Executable struct {
+		Number int64 `json:"number"`
+	} `json:"executable"`
+}
+
+// getJenkinsQueueItem 查一次排队状态。gojenkins 自带的方法会一直等到开始执行，排队久了请求会超时
+func getJenkinsQueueItem(ctx context.Context, client *gojenkins.Jenkins, id int64) (*jenkinsQueueItem, error) {
+	item := &jenkinsQueueItem{}
+	resp, err := client.Requester.GetJSON(ctx, fmt.Sprintf("/queue/item/%d", id), item, nil)
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return &jenkinsQueueItem{Expired: true}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Jenkins 返回 %d", resp.StatusCode)
+	}
+	return item, nil
 }
 
 // getJenkinsBuildSafe 安全获取目标构建对象，规避 gojenkins 库在 Jenkins 域名反代/内网IP不一致时的 URL 拼接 Bug
@@ -1554,6 +1577,16 @@ func getJenkinsBuildSafe(ctx context.Context, job *gojenkins.Job, buildNum int64
 
 	// 兜底尝试原生方法
 	return job.GetBuild(ctx, buildNum)
+}
+
+// markJenkinsJobAborted 不同项目下可能有同名服务，要带上项目名
+func markJenkinsJobAborted(instanceID uint, jobName, folder string) {
+	jobFolder, shortName, _ := parseFolderAndJobName(folder, jobName)
+	q := models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ?", instanceID, shortName)
+	if jobFolder != "" {
+		q = q.Where("project_name = ?", jobFolder)
+	}
+	_ = q.Update("status", "ABORTED").Error
 }
 
 func stopJenkinsBuild(c *gin.Context) {
@@ -1589,6 +1622,34 @@ func stopJenkinsBuild(c *gin.Context) {
 		return
 	}
 
+	if req.BuildNumber <= 0 && req.QueueID > 0 {
+		item, err := getJenkinsQueueItem(ctx, client, req.QueueID)
+		if err != nil {
+			common.ReqBadFailWithMessage("查询排队状态失败，请稍后重试", c)
+			return
+		}
+		// 排队号由前端传入，确认是这个服务的才能取消
+		if item.Expired || !strings.HasSuffix(strings.TrimRight(item.Task.URL, "/"), strings.TrimRight(job.Base, "/")) {
+			common.ReqBadFailWithMessage("没有找到这次排队的构建，请刷新后查看", c)
+			return
+		}
+		if item.Executable.Number == 0 {
+			resp, err := client.Requester.Post(ctx, "/queue/cancelItem", nil, nil, map[string]string{"id": strconv.FormatInt(req.QueueID, 10)})
+			// 取消成功时 Jenkins 可能返回空内容或 404，以排队状态为准
+			if after, qErr := getJenkinsQueueItem(ctx, client, req.QueueID); qErr != nil || !(after.Cancelled || after.Expired) {
+				if logger := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig).Logger; logger != nil {
+					logger.Warn("取消排队失败", zap.Int64("queueId", req.QueueID), zap.Bool("hasResp", resp != nil), zap.Error(err))
+				}
+				common.ReqBadFailWithMessage("取消排队失败，请稍后重试", c)
+				return
+			}
+			markJenkinsJobAborted(req.InstanceID, req.JobName, folder)
+			common.OkWithMessage("已取消排队", c)
+			return
+		}
+		req.BuildNumber = item.Executable.Number
+	}
+
 	build, err := getJenkinsBuildSafe(ctx, job, req.BuildNumber)
 	if err != nil || build == nil {
 		common.ReqBadFailWithMessage("远端 Jenkins 不存在目标构建序列号号段", c)
@@ -1601,7 +1662,7 @@ func stopJenkinsBuild(c *gin.Context) {
 		return
 	}
 
-	_ = models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ?", req.InstanceID, req.JobName).Update("status", "ABORTED").Error
+	markJenkinsJobAborted(req.InstanceID, req.JobName, folder)
 
 	common.OkWithMessage(fmt.Sprintf("构建进程 #%d 执行紧急收归终止动作指令下沉完毕！", build.GetBuildNumber()), c)
 }
@@ -1645,6 +1706,24 @@ func getJenkinsBuildLogs(c *gin.Context) {
 		return
 	}
 
+	// 刚触发的构建还没有构建号，按排队号查，避免把上一次构建的日志当成这次的
+	if queueID, _ := strconv.ParseInt(c.Query("queueId"), 10, 64); buildNum <= 0 && queueID > 0 {
+		item, qErr := getJenkinsQueueItem(ctx, client, queueID)
+		if qErr != nil {
+			common.ReqBadFailWithMessage("查询排队状态失败，请稍后重试", c)
+			return
+		}
+		if item.Cancelled || item.Expired {
+			common.OkWithData(gin.H{"content": "这次构建已取消，或排队记录已过期，请在历史构建里查看\n", "isRunning": false, "result": "NOT_BUILT", "status": "CANCELLED", "buildNumber": 0, "offset": 0}, c)
+			return
+		}
+		if item.Executable.Number == 0 {
+			common.OkWithData(gin.H{"content": "任务正在排队，等待执行节点...\n", "isRunning": true, "status": "QUEUEING", "buildNumber": 0, "offset": 0}, c)
+			return
+		}
+		buildNum = item.Executable.Number
+	}
+
 	build, err := getJenkinsBuildSafe(ctx, job, buildNum)
 	if err != nil || build == nil {
 		// 检查任务是否在 Jenkins 调度队列中排队中
@@ -1682,7 +1761,13 @@ func getJenkinsBuildLogs(c *gin.Context) {
 		} else if buildResult != "" {
 			updates["status"] = buildResult
 		}
-		_ = models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ?", instanceId, jobName).Updates(updates).Error
+		// 只用最新一次构建更新状态，看旧日志时不能把当前状态改掉
+		jobFolder, shortName, _ := parseFolderAndJobName(folder, jobName)
+		q := models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ? AND COALESCE(count, 0) <= ?", instanceId, shortName, curBuildNum)
+		if jobFolder != "" {
+			q = q.Where("project_name = ?", jobFolder)
+		}
+		_ = q.Updates(updates).Error
 	}
 
 	common.OkWithData(gin.H{

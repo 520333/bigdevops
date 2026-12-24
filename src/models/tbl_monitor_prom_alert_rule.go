@@ -89,17 +89,7 @@ func GetMonitorPromAlertRuleAll() (ps []*MonitorPromAlertRule, err error) {
 }
 
 func (obj *MonitorPromAlertRule) GenMapFromKvs(kvs []string) map[string]string {
-	labelsM := map[string]string{}
-	for _, i := range kvs {
-		kvs := strings.Split(i, "=")
-		if len(kvs) != 2 {
-			continue
-		}
-		k := kvs[0]
-		v := kvs[1]
-		labelsM[k] = v
-	}
-	return labelsM
+	return common.GenMapByKvString(kvs)
 }
 
 func (obj *MonitorPromAlertRule) FillDefaultData() {

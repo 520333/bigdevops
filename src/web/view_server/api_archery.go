@@ -59,7 +59,7 @@ func getArcheryInstances(c *gin.Context) {
 	if currentUsername != "" {
 		isPrivileged := false
 		if dbUser, errUser := models.GetUserByUsername(currentUsername); errUser == nil && dbUser != nil {
-			for _, r := range dbUser.Roles {
+			for _, r := range dbUser.ActiveRoles() {
 				rv := strings.ToLower(r.RoleValue)
 				if rv == "super" || rv == "admin" || rv == "bot_super" {
 					isPrivileged = true
@@ -208,7 +208,7 @@ func getArcheryWorkflows(c *gin.Context) {
 
 	if currentUsername != "" {
 		if dbUser, errUser := models.GetUserByUsername(currentUsername); errUser == nil && dbUser != nil {
-			for _, r := range dbUser.Roles {
+			for _, r := range dbUser.ActiveRoles() {
 				rv := strings.ToLower(r.RoleValue)
 				if rv == "super" || rv == "admin" || rv == "bot_super" {
 					isPrivileged = true
@@ -282,7 +282,7 @@ func getArcheryGroups(c *gin.Context) {
 	if currentUsername != "" {
 		isPrivileged := false
 		if dbUser, errUser := models.GetUserByUsername(currentUsername); errUser == nil && dbUser != nil {
-			for _, r := range dbUser.Roles {
+			for _, r := range dbUser.ActiveRoles() {
 				rv := strings.ToLower(r.RoleValue)
 				if rv == "super" || rv == "admin" || rv == "bot_super" {
 					isPrivileged = true
@@ -402,7 +402,7 @@ func auditArcheryWorkflow(c *gin.Context) {
 				// 检查当前用户是否具备超级管理员特权角色 (super / admin / bot_super)
 				isPrivileged := false
 				if dbUser, errUser := models.GetUserByUsername(currentUsername); errUser == nil && dbUser != nil {
-					for _, r := range dbUser.Roles {
+					for _, r := range dbUser.ActiveRoles() {
 						rv := strings.ToLower(r.RoleValue)
 						if rv == "super" || rv == "admin" || rv == "bot_super" {
 							isPrivileged = true

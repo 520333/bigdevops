@@ -583,8 +583,12 @@ func createK8sInstance(c *gin.Context) {
 		return
 	}
 
-	// 尝试同步到集群 Deployment
-	_ = syncK8sDeployment(c, &reqObj)
+	// 实例已保存，部署失败要告诉用户，可以在列表里重新部署
+	if err = syncK8sDeployment(c, &reqObj); err != nil {
+		sc.Logger.Error("部署K8s实例失败", zap.String("实例", reqObj.Name), zap.Error(err))
+		common.OkWithDetailed(gin.H{"deployError": err.Error()}, "实例已保存，但部署失败", c)
+		return
+	}
 
 	common.OkWithMessage("创建成功", c)
 }
@@ -611,8 +615,12 @@ func updateK8sInstance(c *gin.Context) {
 		return
 	}
 
-	// 尝试同步到集群 Deployment
-	_ = syncK8sDeployment(c, &reqObj)
+	// 实例已保存，部署失败要告诉用户，可以在列表里重新部署
+	if err = syncK8sDeployment(c, &reqObj); err != nil {
+		sc.Logger.Error("部署K8s实例失败", zap.String("实例", reqObj.Name), zap.Error(err))
+		common.OkWithDetailed(gin.H{"deployError": err.Error()}, "实例已保存，但部署失败", c)
+		return
+	}
 
 	common.OkWithMessage("更新成功", c)
 }
@@ -785,14 +793,20 @@ func syncK8sDeployment(c *gin.Context, obj *models.K8sInstance) error {
 	// 2. 如果开启了 Service 关联，自动创建/更新 Service
 	if obj.EnableSvc {
 		svc, err := obj.GetK8sService()
-		if err == nil && svc != nil {
+		if err != nil {
+			return fmt.Errorf("生成 Service 失败: %v", err)
+		}
+		if svc != nil {
 			existingSvc, err := kSet.CoreV1().Services(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
 			if err != nil || existingSvc == nil {
-				_, _ = kSet.CoreV1().Services(svc.Namespace).Create(ctx, svc, metav1.CreateOptions{})
+				_, err = kSet.CoreV1().Services(svc.Namespace).Create(ctx, svc, metav1.CreateOptions{})
 			} else {
 				svc.ResourceVersion = existingSvc.ResourceVersion
 				svc.Spec.ClusterIP = existingSvc.Spec.ClusterIP
-				_, _ = kSet.CoreV1().Services(svc.Namespace).Update(ctx, svc, metav1.UpdateOptions{})
+				_, err = kSet.CoreV1().Services(svc.Namespace).Update(ctx, svc, metav1.UpdateOptions{})
+			}
+			if err != nil {
+				return fmt.Errorf("同步 Service 失败: %v", err)
 			}
 		}
 	}
@@ -800,13 +814,19 @@ func syncK8sDeployment(c *gin.Context, obj *models.K8sInstance) error {
 	// 3. 如果开启了 Ingress 域名关联，自动创建/更新 Ingress
 	if obj.EnableIngress && obj.IngressHost != "" {
 		ing, err := obj.GetK8sIngress()
-		if err == nil && ing != nil {
+		if err != nil {
+			return fmt.Errorf("生成 Ingress 失败: %v", err)
+		}
+		if ing != nil {
 			existingIng, err := kSet.NetworkingV1().Ingresses(ing.Namespace).Get(ctx, ing.Name, metav1.GetOptions{})
 			if err != nil || existingIng == nil {
-				_, _ = kSet.NetworkingV1().Ingresses(ing.Namespace).Create(ctx, ing, metav1.CreateOptions{})
+				_, err = kSet.NetworkingV1().Ingresses(ing.Namespace).Create(ctx, ing, metav1.CreateOptions{})
 			} else {
 				ing.ResourceVersion = existingIng.ResourceVersion
-				_, _ = kSet.NetworkingV1().Ingresses(ing.Namespace).Update(ctx, ing, metav1.UpdateOptions{})
+				_, err = kSet.NetworkingV1().Ingresses(ing.Namespace).Update(ctx, ing, metav1.UpdateOptions{})
+			}
+			if err != nil {
+				return fmt.Errorf("同步 Ingress 失败: %v", err)
 			}
 		}
 	}

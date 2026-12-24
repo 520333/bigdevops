@@ -45,7 +45,7 @@ func IsUserSuperRole(user *SystemUser, superRoleName string) bool {
 	if superRoleName == "" {
 		superRoleName = "super"
 	}
-	for _, role := range user.Roles {
+	for _, role := range user.ActiveRoles() {
 		if role != nil && (strings.EqualFold(role.RoleValue, superRoleName) || strings.EqualFold(role.RoleName, superRoleName)) {
 			return true
 		}
@@ -69,7 +69,7 @@ func FilterJobsByPermission(query *gorm.DB, user *SystemUser, superRoleName stri
 	}
 
 	var roleIDs []uint
-	for _, r := range user.Roles {
+	for _, r := range user.ActiveRoles() {
 		if r != nil && r.ID > 0 {
 			roleIDs = append(roleIDs, r.ID)
 		}
@@ -207,7 +207,7 @@ func CheckJobOperationPermission(user *SystemUser, superRoleName, projectName, d
 	}
 
 	var roleIDs []uint
-	for _, r := range user.Roles {
+	for _, r := range user.ActiveRoles() {
 		if r != nil && r.ID > 0 {
 			roleIDs = append(roleIDs, r.ID)
 		}
