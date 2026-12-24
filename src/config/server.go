@@ -35,6 +35,8 @@ type ServerConfig struct {
 	//ArtifactoryC                    *ArtifactoryConfig   `yaml:"artifactory"`
 	ArcheryC      *ArcheryConfig `yaml:"archery"`
 	EnableSwagger bool           `yaml:"enable_swagger"`
+	// 监控主机下载 Prometheus、AlertManager 配置时要带的口令，不填则不校验
+	ConfigDownloadToken string `yaml:"config_download_token"`
 }
 
 type DingTalkSSOConfig struct {

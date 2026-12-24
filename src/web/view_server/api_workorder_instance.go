@@ -7,6 +7,7 @@ import (
 	"bigdevops/src/models"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,91 +50,17 @@ func approvalWorkOrderInstance(c *gin.Context) {
 		return
 	}
 
-	var flowNodes []models.WorkOrderFlowNode
-	err = json.Unmarshal([]byte(dbObj.ActualFlowData), &flowNodes)
-	if err != nil {
-		errMsg := "工单实例模板解析为空或失败"
-		sc.Logger.Error(errMsg, zap.Any("工单实例", id), zap.Error(err))
-		common.FailWithMessage(errMsg, c)
-		return
-	}
-
-	// 1. 寻找当前待处理的节点索引 (第一个 ActualUser 为空的节点)
-	thisNodeIndex := -1
-	for index, flowNode := range flowNodes {
-		if flowNode.ActualUser == "" {
-			thisNodeIndex = index
-			break
-		}
-	}
-
-	if thisNodeIndex == -1 {
-		common.FailWithMessage("该工单已无待处理节点", c)
-		return
-	}
-
-	isPass := false
-	outPut := ""
-	// 2. 根据审批动作计算状态流转
-	switch approvalAction {
-	case common.ApprovalActionPass:
-		// 默认假设当前节点通过后，工单就走完了
-		isPass = true
-		outPut = "审批通过"
-		dbObj.Status = common.WORKORDER_INSTANCE_FINISHED
-		dbObj.CurrentFlowNode = "" // 流程走完，当前节点置空
-
-		// 遍历寻找下一个需要处理的节点
-		for nextIndex := thisNodeIndex + 1; nextIndex < len(flowNodes); nextIndex++ {
-			nextNode := flowNodes[nextIndex]
-
-			// 兼容前端传来的 Type (可能是常量枚举，也可能是中文名，根据你的 flowNode 结构决定)
-			if nextNode.Type == common.FLOW_TYPE_APPROVAL || nextNode.Type == "审批节点" {
-				dbObj.Status = common.WORKORDER_INSTANCE_PENDINGAPPROVAL
-				dbObj.CurrentFlowNode = nextNode.DefineUserOrGroup
-				break
-			} else if nextNode.Type == common.FLOW_TYPE_ACTION || nextNode.Type == "执行节点" {
-				dbObj.Status = common.WORKORDER_INSTANCE_PENDING_ACTION
-				dbObj.CurrentFlowNode = nextNode.DefineUserOrGroup
-				break
-			} else if nextNode.Type == "Start" || nextNode.Type == "起始节点" || nextNode.Type == "开始节点" {
-				continue
-			} else if nextNode.Type == "Stop" || nextNode.Type == "结束节点" {
-				break
-			}
-		}
-
-	case common.ApprovalActionReject:
-		// 拒绝的话，直接打回，流程终止
-		isPass = false
+	pass := approvalAction == common.ApprovalActionPass
+	outPut := "审批通过"
+	if !pass {
 		outPut = "审批拒绝"
 		if message != "" {
 			outPut = message
 		}
-		dbObj.Status = common.WORKORDER_INSTANCE_APPROVAL_REJECT
-		dbObj.CurrentFlowNode = ""
 	}
-
-	// 3. 记录当前节点的执行人和完成时间
-	flowNodes[thisNodeIndex].ActualUser = dbUser.Username
-	flowNodes[thisNodeIndex].EndTime = time.Now().Format("2006-01-02 15:04:05")
-	flowNodes[thisNodeIndex].IsPassOrIsSuccess = isPass
-	flowNodes[thisNodeIndex].OutPut = outPut
-
-	flownodeStr, _ := json.Marshal(flowNodes)
-	dbObj.ActualFlowData = string(flownodeStr)
-
-	// 4. 🚨 核心修复：使用 Map 强制更新数据库
-	// GORM 默认结构体更新会忽略零值(空字符串)，导致结束或拒绝时 current_flow_node 无法在数据库中被清空
-	err = models.Db.Model(&dbObj).Where("id = ?", dbObj.ID).Updates(map[string]interface{}{
-		"status":            dbObj.Status,
-		"current_flow_node": dbObj.CurrentFlowNode,
-		"actual_flow_data":  dbObj.ActualFlowData,
-	}).Error
-
-	if err != nil {
-		sc.Logger.Error("更新审批记录错误", zap.Any("工单实例", id), zap.Error(err))
-		common.FailWithMessage(err.Error(), c)
+	if err = dbObj.HandleCurrentNode(dbUser, common.WORKORDER_INSTANCE_PENDINGAPPROVAL, pass, outPut); err != nil {
+		sc.Logger.Warn("审批工单失败", zap.String("工单实例", id), zap.String("用户", userName), zap.Error(err))
+		common.ReqBadFailWithMessage(err.Error(), c)
 		return
 	}
 
@@ -146,7 +73,6 @@ func approvalWorkOrderInstance(c *gin.Context) {
 		}
 	}
 
-	// 5. 返回结果
 	msg := "认领并审批通过成功"
 	if approvalAction == common.ApprovalActionReject {
 		msg = "已拒绝该审批"
@@ -191,79 +117,13 @@ func actionWorkOrderInstance(c *gin.Context) {
 		return
 	}
 
-	var flowNodes []models.WorkOrderFlowNode
-	err = json.Unmarshal([]byte(dbObj.ActualFlowData), &flowNodes)
-	if err != nil {
-		errMsg := "工单实例模板解析为空或失败"
-		sc.Logger.Error(errMsg, zap.Any("工单实例", id), zap.Error(err))
-		common.FailWithMessage(errMsg, c)
+	if strings.TrimSpace(reqObj.Output) == "" {
+		common.ReqBadFailWithMessage("请填写执行结果", c)
 		return
 	}
-
-	// 1. 安全寻找当前正在执行的节点 (第一个 ActualUser 为空的节点)
-	thisNodeIndex := -1
-	for index, flowNode := range flowNodes {
-		if flowNode.ActualUser == "" {
-			thisNodeIndex = index
-			break
-		}
-	}
-
-	if thisNodeIndex == -1 {
-		common.FailWithMessage("该工单已无待处理节点", c)
-		return
-	}
-
-	// 2. 提前记录当前节点的执行结果和输出
-	flowNodes[thisNodeIndex].ActualUser = dbUser.Username
-	flowNodes[thisNodeIndex].OutPut = reqObj.Output
-	flowNodes[thisNodeIndex].IsPassOrIsSuccess = reqObj.IsSuccess
-	flowNodes[thisNodeIndex].EndTime = time.Now().Format("2006-01-02 15:04:05")
-
-	// 3. 根据执行结果动态判断流转状态
-	if reqObj.IsSuccess {
-		// 默认假设执行成功后，工单就彻底结束了
-		dbObj.Status = common.WORKORDER_INSTANCE_FINISHED
-		dbObj.CurrentFlowNode = "" // 流程走完，当前节点置空
-
-		// 往后遍历，看看是不是还有下一个节点要走（比如连续两个执行节点）
-		for nextIndex := thisNodeIndex + 1; nextIndex < len(flowNodes); nextIndex++ {
-			nextNode := flowNodes[nextIndex]
-
-			if nextNode.Type == common.FLOW_TYPE_APPROVAL || nextNode.Type == "审批节点" {
-				dbObj.Status = common.WORKORDER_INSTANCE_PENDINGAPPROVAL
-				dbObj.CurrentFlowNode = nextNode.DefineUserOrGroup
-				break
-			} else if nextNode.Type == common.FLOW_TYPE_ACTION || nextNode.Type == "执行节点" {
-				dbObj.Status = common.WORKORDER_INSTANCE_PENDING_ACTION
-				dbObj.CurrentFlowNode = nextNode.DefineUserOrGroup
-				break
-			} else if nextNode.Type == "Start" || nextNode.Type == "起始节点" || nextNode.Type == "开始节点" {
-				continue
-			} else if nextNode.Type == "Stop" || nextNode.Type == "结束节点" {
-				break
-			}
-		}
-	} else {
-		// 💡 如果执行失败，直接中断流程。你可以定义为 FAILED，这里我先复用驳回状态
-		dbObj.Status = common.WORKORDER_INSTANCE_APPROVAL_REJECT
-		dbObj.CurrentFlowNode = ""
-	}
-
-	// 4. 落盘保存
-	flownodeStr, _ := json.Marshal(flowNodes)
-	dbObj.ActualFlowData = string(flownodeStr)
-
-	// 🚨 核心：必须使用 Map 强制更新，确保能把 CurrentFlowNode 更新为 ""
-	err = models.Db.Model(&dbObj).Where("id = ?", dbObj.ID).Updates(map[string]interface{}{
-		"status":            dbObj.Status,
-		"current_flow_node": dbObj.CurrentFlowNode,
-		"actual_flow_data":  dbObj.ActualFlowData,
-	}).Error
-
-	if err != nil {
-		sc.Logger.Error("更新执行记录错误", zap.Any("工单实例", id), zap.Error(err))
-		common.FailWithMessage(err.Error(), c)
+	if err = dbObj.HandleCurrentNode(dbUser, common.WORKORDER_INSTANCE_PENDING_ACTION, reqObj.IsSuccess, reqObj.Output); err != nil {
+		sc.Logger.Warn("提交执行结果失败", zap.String("工单实例", id), zap.String("用户", userName), zap.Error(err))
+		common.ReqBadFailWithMessage(err.Error(), c)
 		return
 	}
 
@@ -318,8 +178,8 @@ func commentWorkOrderInstance(c *gin.Context) {
 
 	comments = append(comments, reqObj)
 	commentStr, _ := json.Marshal(comments)
-	dbObj.Comments = string(commentStr)
-	err = dbObj.UpdateOne()
+	// 只更新评论，避免把别人刚提交的审批结果覆盖回去
+	err = models.Db.Model(&models.WorkOrderInstance{}).Where("id = ?", dbObj.ID).Update("comments", string(commentStr)).Error
 
 	if err != nil {
 		sc.Logger.Error("更新评论记录错误", zap.Any("工单实例", id), zap.Error(err))
@@ -363,6 +223,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 
 	var objs []*models.WorkOrderInstance
 	isRelatedWithMe := false
+	isSuper := models.IsUserSuperRole(dbUser, sc.SuperRoleName)
 	queryModel := c.DefaultQuery("queryModel", common.WORKORDER_INSTANCE_QUERYMODE_ALL)
 
 	switch queryModel {
@@ -389,6 +250,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 
 		for _, obj := range objs {
 			obj.FillFrontAllData()
+			obj.CanDelete = isSuper || obj.UserID == dbUser.ID
 		}
 
 		common.OkWithDetailed(gin.H{
@@ -438,6 +300,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 		}
 		for _, obj := range pagedObjs {
 			obj.FillFrontAllData()
+			obj.CanDelete = isSuper || obj.UserID == dbUser.ID
 		}
 
 		common.OkWithDetailed(gin.H{
@@ -447,14 +310,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 
 	case common.WORKORDER_INSTANCE_QUERYMODE_APPROVAL:
 		isRelatedWithMe = true
-		currentFlowNodes := []string{
-			fmt.Sprintf("用户@%s", dbUser.Username),
-			dbUser.Username,
-		}
-		for _, role := range dbUser.Roles {
-			currentFlowNodes = append(currentFlowNodes, fmt.Sprintf("组@%s", role.RoleName))
-			currentFlowNodes = append(currentFlowNodes, role.RoleName)
-		}
+		currentFlowNodes := models.WorkOrderHandlerNames(dbUser)
 
 		total := models.GetWorkOrderInstanceByStatusAndCurrentCount(common.WORKORDER_INSTANCE_PENDINGAPPROVAL, currentFlowNodes)
 
@@ -469,6 +325,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 			for _, obj := range objs {
 				obj.IsRelatedWithMe = isRelatedWithMe
 				obj.FillFrontAllData()
+				obj.CanDelete = isSuper || obj.UserID == dbUser.ID
 			}
 		} else {
 			objs = []*models.WorkOrderInstance{}
@@ -481,14 +338,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 
 	case common.WORKORDER_INSTANCE_QUERYMODE_ACTION:
 		isRelatedWithMe = true
-		currentFlowNodes := []string{
-			fmt.Sprintf("用户@%s", dbUser.Username),
-			dbUser.Username,
-		}
-		for _, role := range dbUser.Roles {
-			currentFlowNodes = append(currentFlowNodes, fmt.Sprintf("组@%s", role.RoleName))
-			currentFlowNodes = append(currentFlowNodes, role.RoleName)
-		}
+		currentFlowNodes := models.WorkOrderHandlerNames(dbUser)
 
 		total := models.GetWorkOrderInstanceByStatusAndCurrentCount(common.WORKORDER_INSTANCE_PENDING_ACTION, currentFlowNodes)
 
@@ -503,6 +353,7 @@ func getWorkOrderInstanceList(c *gin.Context) {
 			for _, obj := range objs {
 				obj.IsRelatedWithMe = isRelatedWithMe
 				obj.FillFrontAllData()
+				obj.CanDelete = isSuper || obj.UserID == dbUser.ID
 			}
 		} else {
 			objs = []*models.WorkOrderInstance{}
@@ -642,14 +493,43 @@ func updateWorkOrderInstance(c *gin.Context) {
 		}
 	}
 
-	_, err = models.GetWorkOrderInstanceById(int(reqObj.ID))
+	dbObj, err := models.GetWorkOrderInstanceById(int(reqObj.ID))
 	if err != nil {
 		sc.Logger.Error("根据id找工单实例错误", zap.Any("工单实例", reqObj), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
 
-	err = reqObj.UpdateOne()
+	if !canManageWorkOrder(c, sc, dbObj) {
+		common.Req403WithMessage("只有提交人可以修改工单", c)
+		return
+	}
+	// 审批状态和流程记录只能由审批、执行接口改
+	updates := map[string]interface{}{}
+	if reqObj.Title != "" {
+		updates["title"] = reqObj.Title
+	}
+	if reqObj.ActualApiJsonData != "" {
+		updates["actual_api_json_data"] = reqObj.ActualApiJsonData
+	}
+	if reqObj.DesireFinishTime != nil {
+		updates["desire_finish_time"] = reqObj.DesireFinishTime
+	}
+	if len(updates) == 0 {
+		common.ReqBadFailWithMessage("没有要修改的内容", c)
+		return
+	}
+	// 有人审批过就不能再改，否则执行的内容和审批时看到的不一样
+	if dbObj.Status != common.WORKORDER_INSTANCE_PENDINGAPPROVAL || dbObj.HasHandledNode() {
+		common.ReqBadFailWithMessage("工单已开始处理，不能再修改", c)
+		return
+	}
+	res := models.Db.Model(&models.WorkOrderInstance{}).
+		Where("id = ? AND actual_flow_data = ?", dbObj.ID, dbObj.ActualFlowData).Updates(updates)
+	err = res.Error
+	if err == nil && res.RowsAffected == 0 {
+		err = models.ErrWorkOrderChanged
+	}
 	if err != nil {
 		sc.Logger.Error("更新工单实例错误", zap.Any("工单实例", reqObj), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
@@ -657,6 +537,15 @@ func updateWorkOrderInstance(c *gin.Context) {
 	}
 
 	common.OkWithMessage("更新成功", c)
+}
+
+// canManageWorkOrder 只有提交人和超级管理员能修改、删除工单
+func canManageWorkOrder(c *gin.Context, sc *config.ServerConfig, order *models.WorkOrderInstance) bool {
+	user, err := models.GetUserByUsername(c.GetString(common.GIN_CTX_JWT_USER_NAME))
+	if err != nil || user == nil {
+		return false
+	}
+	return order.UserID == user.ID || models.IsUserSuperRole(user, sc.SuperRoleName)
 }
 
 // @Summary      删除工单申请实例
@@ -677,6 +566,11 @@ func deleteWorkOrderInstance(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("根据id找工单实例错误", zap.Any("工单实例", id), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+
+	if !canManageWorkOrder(c, sc, dbRole) {
+		common.Req403WithMessage("只有提交人可以删除工单", c)
 		return
 	}
 
@@ -707,13 +601,8 @@ func getWorkOrderNotificationList(c *gin.Context) {
 		return
 	}
 
-	isAdminUser := (userName == "admin")
-	for _, r := range dbUser.Roles {
-		if r.RoleName == "admin" {
-			isAdminUser = true
-			break
-		}
-	}
+	handlerNames := models.WorkOrderHandlerNames(dbUser)
+	isAdminUser := userName == "admin" || slices.Contains(handlerNames, "组@admin")
 
 	type ListItem struct {
 		ID          string `json:"id"`
@@ -748,20 +637,7 @@ func getWorkOrderNotificationList(c *gin.Context) {
 			order.FillFrontAllData()
 
 			// 严谨判断：只有当前流转节点匹配当前用户或当前用户所在角色时，才是当前用户的待办
-			isMyTodo := false
-			if order.CurrentFlowNode == userName || strings.Contains(order.CurrentFlowNode, userName) {
-				isMyTodo = true
-			} else {
-				for _, role := range dbUser.Roles {
-					if order.CurrentFlowNode == role.RoleName || strings.Contains(order.CurrentFlowNode, role.RoleName) {
-						isMyTodo = true
-						break
-					}
-				}
-			}
-			if order.CurrentFlowNode == "admin" && isAdminUser {
-				isMyTodo = true
-			}
+			isMyTodo := slices.Contains(handlerNames, order.CurrentFlowNode)
 
 			if isMyTodo {
 				statusText := "待审批"

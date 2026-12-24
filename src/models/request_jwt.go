@@ -37,7 +37,7 @@ type OnlineSession struct {
 	IP             string    `json:"ip"`
 	Browser        string    `json:"browser"`
 	OS             string    `json:"os"`
-	Token          string    `json:"token"`
+	Token          string    `json:"-"` // 只在内部校验用，返回给前端会让别人冒用登录
 }
 
 // OnlineUserSessions 全局维护：username -> OnlineSession

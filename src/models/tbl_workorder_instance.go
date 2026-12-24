@@ -1,7 +1,6 @@
 package models
 
 import (
-	"bigdevops/src/common"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +37,7 @@ type WorkOrderInstance struct {
 	Template        *WorkOrderTemplate `json:"template" gorm:"-"`
 	Key             string             `json:"key" gorm:"-"` // 前端表格使用
 	CreateUserName  string             `json:"createUserName" gorm:"-"`
+	CanDelete       bool               `json:"canDelete" gorm:"-"` // 只有提交人和超级管理员可以删除
 }
 
 func (obj *WorkOrderInstance) Create() error {
@@ -53,11 +53,30 @@ func (obj *WorkOrderInstance) CreateOne() error {
 	if err != nil {
 		return err
 	}
-	obj.Status = common.WORKORDER_INSTANCE_PENDINGAPPROVAL
 	dbTemplate.FillFrontAllData()
-	actualFlowData, _ := json.Marshal(dbTemplate.Process.FlowNodes)
+	if dbTemplate.Process == nil {
+		return errors.New("工单模板没有关联审批流程")
+	}
+	nodes := dbTemplate.Process.FlowNodes
+	obj.Status, obj.CurrentFlowNode = NextFlowStep(nodes, 0)
+	if obj.CurrentFlowNode == "" {
+		return errors.New("审批流程没有可处理的节点，或节点没有设置处理人")
+	}
+	// 提交工单就是起始节点，不需要再有人处理
+	submitter := ""
+	if dbUser, _ := GetUserById(int(obj.UserID)); dbUser != nil {
+		submitter = dbUser.Username
+	}
+	for i := range nodes {
+		if nodes[i].isStart() {
+			nodes[i].ActualUser = submitter
+			nodes[i].EndTime = time.Now().Format("2006-01-02 15:04:05")
+			nodes[i].IsPassOrIsSuccess = true
+			nodes[i].OutPut = "提交工单"
+		}
+	}
+	actualFlowData, _ := json.Marshal(nodes)
 	obj.ActualFlowData = string(actualFlowData)
-	obj.CurrentFlowNode = dbTemplate.Process.FlowNodes[0].DefineUserOrGroup
 	return Db.Create(obj).Error
 }
 

@@ -23,10 +23,10 @@ func ConfigRouter(r *gin.Engine) {
 
 	noAuth := r.Group("/noAuth")
 	{
-		noAuth.GET("/downloadPrometheusMainConfigYaml", downloadPrometheusMainConfigYaml) //prometheus主配置文件
-		noAuth.GET("/downloadPrometheusAlertRuleMainConfigYaml", downloadPrometheusAlertRuleMainConfigYaml)
-		noAuth.GET("/downloadPrometheusRecordRuleMainConfigYaml", downloadPrometheusRecordRuleMainConfigYaml)
-		noAuth.GET("/downloadAlertManagerMainConfigYaml", downloadAlertManagerMainConfigYaml) //alertManager主配置文件
+		noAuth.GET("/downloadPrometheusMainConfigYaml", middleware.ConfigDownloadToken(), downloadPrometheusMainConfigYaml) //prometheus主配置文件
+		noAuth.GET("/downloadPrometheusAlertRuleMainConfigYaml", middleware.ConfigDownloadToken(), downloadPrometheusAlertRuleMainConfigYaml)
+		noAuth.GET("/downloadPrometheusRecordRuleMainConfigYaml", middleware.ConfigDownloadToken(), downloadPrometheusRecordRuleMainConfigYaml)
+		noAuth.GET("/downloadAlertManagerMainConfigYaml", middleware.ConfigDownloadToken(), downloadAlertManagerMainConfigYaml) //alertManager主配置文件
 		noAuth.GET("/getLeafStreeNodeBindIps", getLeafStreeNodeBindIps)
 		noAuth.GET("/getDnsBlackboxTargets", getDnsBlackboxTargets)
 		noAuth.GET("/getMonitorOndutyGroupFuturePlan/:id", getMonitorOndutyGroupFuturePlan)

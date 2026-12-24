@@ -7,6 +7,7 @@ import (
 	"bigdevops/src/models"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -804,6 +805,9 @@ func updateJenkinsJob(c *gin.Context) {
 		folder = req.ProjectName
 	}
 	folder, realJobName, fullJobName := parseFolderAndJobName(folder, jobName)
+	if !requireJenkinsJobUpdate(c, sc, req, realJobName, folder) {
+		return
+	}
 
 	script := req.PipelineScript
 	if script != "" {
@@ -1013,6 +1017,10 @@ func getJenkinsJobRemotePipeline(c *gin.Context) {
 		return
 	}
 
+	if !requireJenkinsJob(c, instanceId, jobName, folder, false) {
+		return
+	}
+
 	ctx := c.Request.Context()
 	job, err := getJenkinsJobHelper(ctx, client, jobName, folder)
 	if err != nil || job == nil {
@@ -1071,6 +1079,10 @@ func toggleJenkinsJobDeleteLock(c *gin.Context) {
 		fullName = folder + "/" + req.JobName
 	}
 
+	if !requireJenkinsJob(c, req.InstanceID, req.JobName, folder, true) {
+		return
+	}
+
 	targetVal := 2
 	switch v := req.Enable.(type) {
 	case float64:
@@ -1116,6 +1128,10 @@ func deleteJenkinsJob(c *gin.Context) {
 		return
 	}
 
+	if !requireJenkinsJob(c, instanceId, jobName, folder, true) {
+		return
+	}
+
 	fullJobName := jobName
 	if folder != "" && !strings.HasPrefix(jobName, folder+"/") && jobName != folder {
 		fullJobName = folder + "/" + jobName
@@ -1157,6 +1173,12 @@ type triggerBuildReq struct {
 	Port           string                 `json:"port"`
 	TargetHost     string                 `json:"targetHost"`
 	CustomParams   map[string]interface{} `json:"customParams"`
+}
+
+// groovyString 把任意文本写成 Groovy 字符串。脚本以管理员身份执行，
+// 用 base64 传内容，用户填的参数就不会被当成代码
+func groovyString(v string) string {
+	return fmt.Sprintf(`new String("%s".decodeBase64(), "UTF-8")`, base64.StdEncoding.EncodeToString([]byte(v)))
 }
 
 // executeJenkinsGroovy 向 Jenkins 发送并执行 Groovy 脚本，返回纯文本响应
@@ -1210,7 +1232,7 @@ func ensureUserJenkinsToken(ctx context.Context, logger *zap.Logger, inst *model
 
 	groovyScript := fmt.Sprintf(`
 try {
-    def user = hudson.model.User.getById("%s", true)
+    def user = hudson.model.User.getById(%s, true)
     if (user != null) {
         def prop = user.getProperty(jenkins.security.ApiTokenProperty.class)
         if (prop == null) {
@@ -1227,7 +1249,7 @@ try {
 } catch(Exception e) {
     println "ERROR:" + e.getMessage()
 }
-`, username)
+`, groovyString(username))
 
 	respContent, err := executeJenkinsGroovy(ctx, inst, groovyScript)
 	if err != nil {
@@ -1266,21 +1288,19 @@ try {
 func triggerJenkinsBuildWithCause(ctx context.Context, inst *models.JenkinsInstance, jobFullName string, operator string, params map[string]string) (int64, error) {
 	var paramStatements []string
 	for k, v := range params {
-		escapedK := strings.ReplaceAll(k, "\"", "\\\"")
-		escapedV := strings.ReplaceAll(v, "\"", "\\\"")
-		paramStatements = append(paramStatements, fmt.Sprintf(`paramValues.add(new StringParameterValue("%s", "%s"))`, escapedK, escapedV))
+		paramStatements = append(paramStatements, fmt.Sprintf(`paramValues.add(new StringParameterValue(%s, %s))`, groovyString(k), groovyString(v)))
 	}
 
 	groovyScript := fmt.Sprintf(`
 import hudson.model.*
 
-def job = jenkins.model.Jenkins.instance.getItemByFullName("%s")
+def job = jenkins.model.Jenkins.instance.getItemByFullName(%s)
 if (job == null) {
     println "ERROR:JOB_NOT_FOUND"
     return
 }
 
-def cause = new Cause.UserIdCause("%s")
+def cause = new Cause.UserIdCause(%s)
 def causeAction = new CauseAction(cause)
 
 def paramValues = []
@@ -1297,7 +1317,7 @@ if (queueItem != null) {
 } else {
     println "ERROR:QUEUE_FAILED"
 }
-`, jobFullName, operator, strings.Join(paramStatements, "\n"))
+`, groovyString(jobFullName), groovyString(operator), strings.Join(paramStatements, "\n"))
 
 	respContent, err := executeJenkinsGroovy(ctx, inst, groovyScript)
 	if err != nil {
@@ -1331,41 +1351,17 @@ func triggerJenkinsBuild(c *gin.Context) {
 		}
 	}
 
-	// 优先取登录人真实账号（Keycloak 登录名，如 xin），杜绝中文真实姓名干扰
-	operator := ""
-	if userNameVal, ok := c.Get(common.GIN_CTX_JWT_USER_NAME); ok {
-		operator = strings.TrimSpace(fmt.Sprintf("%v", userNameVal))
-	}
-	if operator == "" {
-		operator = strings.TrimSpace(req.CreateUserName)
-	}
+	// 操作人只取登录账号，不用请求里带的名字
+	operator := strings.TrimSpace(c.GetString(common.GIN_CTX_JWT_USER_NAME))
 
 	ctx := c.Request.Context()
 
-	// 数据权限安全校验：判断当前用户所属角色是否被授予该项目、该部署环境的构建权限
-	if scVal, ok := c.Get(common.GIN_CTX_CONFIG_CONFIG); ok {
-		if sc, ok := scVal.(*config.ServerConfig); ok {
-			var dbUser *models.SystemUser
-			if operator != "" {
-				dbUser, _ = models.GetUserByUsername(operator)
-			}
-			targetProject := req.ProjectName
-			if targetProject == "" {
-				targetProject = req.Folder
-			}
-			targetEnv := ""
-			var localJob models.JenkinsJob
-			if err := models.Db.Where("instance_id = ? AND name = ?", req.InstanceID, req.JobName).First(&localJob).Error; err == nil {
-				if targetProject == "" {
-					targetProject = localJob.ProjectName
-				}
-				targetEnv = localJob.DeployEnv
-			}
-			if !models.CheckJobOperationPermission(dbUser, sc.SuperRoleName, targetProject, targetEnv, req.JobName, true) {
-				common.Req403WithMessage(fmt.Sprintf("权限拒绝：您所属角色无权对作业 [%s] 发起构建部署！", req.JobName), c)
-				return
-			}
-		}
+	folder := req.Folder
+	if folder == "" {
+		folder = req.ProjectName
+	}
+	if !requireJenkinsJob(c, req.InstanceID, req.JobName, folder, true) {
+		return
 	}
 
 	inst, err := models.GetJenkinsInstanceById(req.InstanceID)
@@ -1567,12 +1563,22 @@ func stopJenkinsBuild(c *gin.Context) {
 		return
 	}
 
+	folder := req.Folder
+	if folder == "" {
+		folder = req.ProjectName
+	}
+	if !requireJenkinsJob(c, req.InstanceID, req.JobName, folder, true) {
+		return
+	}
+
 	jcVal, ok := c.Get(common.GIN_CTX_JENKINS_CACHE)
 	if !ok {
+		common.ReqBadFailWithMessage("Jenkins 连接还没有初始化", c)
 		return
 	}
 	client := jcVal.(*cache.JenkinsCache).GetJenkinsClientById(req.InstanceID)
 	if client == nil {
+		common.ReqBadFailWithMessage("Jenkins 实例连接失败", c)
 		return
 	}
 
@@ -1625,6 +1631,10 @@ func getJenkinsBuildLogs(c *gin.Context) {
 
 	if jobName == "" {
 		common.ReqBadFailWithMessage("未能判定监控哪个指定系统名称", c)
+		return
+	}
+
+	if !requireJenkinsJob(c, instanceId, jobName, folder, false) {
 		return
 	}
 
@@ -1686,7 +1696,7 @@ func getJenkinsBuildLogs(c *gin.Context) {
 
 // getJenkinsJobStageView 联线 Jenkins 提取真实的 Stage View 流水线阶段与运行状态
 func getJenkinsJobStageView(c *gin.Context) {
-	client, _, ok := getJenkinsClientFromCtx(c)
+	client, instanceId, ok := getJenkinsClientFromCtx(c)
 	if !ok {
 		return
 	}
@@ -1695,6 +1705,10 @@ func getJenkinsJobStageView(c *gin.Context) {
 	folder := c.DefaultQuery("folder", c.Query("projectName"))
 	if jobName == "" {
 		common.ReqBadFailWithMessage("缺少必要的作业名称", c)
+		return
+	}
+
+	if !requireJenkinsJob(c, instanceId, jobName, folder, false) {
 		return
 	}
 
@@ -1882,7 +1896,7 @@ func parseJenkinsXmlParams(xmlContent string) []JobParameterDefItem {
 
 // getJenkinsJobParameters 动态提取 Jenkins Job 真实参数结构，供前端自适应渲染
 func getJenkinsJobParameters(c *gin.Context) {
-	client, _, ok := getJenkinsClientFromCtx(c)
+	client, instanceId, ok := getJenkinsClientFromCtx(c)
 	if !ok {
 		return
 	}
@@ -1891,6 +1905,10 @@ func getJenkinsJobParameters(c *gin.Context) {
 	folder := c.DefaultQuery("folder", c.Query("projectName"))
 	if jobName == "" {
 		common.ReqBadFailWithMessage("缺少必要的任务名称(jobName)", c)
+		return
+	}
+
+	if !requireJenkinsJob(c, instanceId, jobName, folder, false) {
 		return
 	}
 
@@ -1979,7 +1997,7 @@ func formatJenkinsCommitDateToBeijingTime(rawDate string) string {
 
 // getJenkinsJobBuildHistory 查询指定 Job 的历史构建列表（含构建入参、耗时、触发人、Commits等）
 func getJenkinsJobBuildHistory(c *gin.Context) {
-	client, _, ok := getJenkinsClientFromCtx(c)
+	client, instanceId, ok := getJenkinsClientFromCtx(c)
 	if !ok {
 		return
 	}
@@ -1994,6 +2012,10 @@ func getJenkinsJobBuildHistory(c *gin.Context) {
 
 	if jobName == "" {
 		common.ReqBadFailWithMessage("缺少必要的任务名称(jobName)", c)
+		return
+	}
+
+	if !requireJenkinsJob(c, instanceId, jobName, folder, false) {
 		return
 	}
 

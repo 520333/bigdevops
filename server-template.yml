@@ -12,6 +12,8 @@ jwt:
   issuer: dawn     # 签发者
 
 alert_manager_api: http://192.168.50.200:9093
+# 监控主机下载 Prometheus/AlertManager 配置的口令。建议设置，并填到 scripts/reload_*.sh 的 TOKEN 里；留空则不校验
+config_download_token: ""
 enable_swagger: false # 是否开启 Swagger 接口文档页面 (/swagger/index.html)
 
 # 前端访问域名/地址 (用于工单回调通知与邮件链接跳转)

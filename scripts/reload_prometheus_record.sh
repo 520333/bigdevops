@@ -6,9 +6,11 @@ EOF
 cat <<"EOF" >/opt/app/prometheus/reload_prometheus_record.sh
 #!/bin/bash
 SERVER=192.168.50.1:8080
+# 和 server.yml 的 config_download_token 保持一致
+TOKEN=""
 HOST=$(ip route get 8.8.8.8 | awk '{print $7}')
 
-RES=`curl http://${SERVER}/noAuth/downloadPrometheusRecordRuleMainConfigYaml?ip=${HOST}`
+RES=`curl -H "X-Download-Token: ${TOKEN}" http://${SERVER}/noAuth/downloadPrometheusRecordRuleMainConfigYaml?ip=${HOST}`
 echo $RES
 
 if [ -z "$RES" ]; then

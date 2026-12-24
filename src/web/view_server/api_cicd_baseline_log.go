@@ -3,6 +3,7 @@ package view_server
 import (
 	"bigdevops/src/common"
 	"bigdevops/src/config"
+	"bigdevops/src/models"
 	"bigdevops/src/pbms"
 	"context"
 	"fmt"
@@ -41,6 +42,17 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 		return
 	}
 	defer wsConn.Close()
+
+	user, err := models.GetUserByUsername(c.GetString(common.GIN_CTX_JWT_USER_NAME))
+	if err != nil {
+		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("[错误] 用户校验失败\r\n"))
+		return
+	}
+	instanceID, _ := strconv.Atoi(c.Query("instanceId"))
+	if reason := checkBaselineLogAccess(user, sc.SuperRoleName, uint(instanceID), c.Query("jobName"), c.Query("folder"), runtimeType, strings.TrimSpace(c.Query("logPath"))); reason != "" {
+		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("[错误] "+reason+"\r\n"))
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
