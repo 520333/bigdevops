@@ -50,6 +50,7 @@ func setupLoginTest(t *testing.T, sc *config.ServerConfig) *gin.Engine {
 	r := gin.New()
 	r.Use(func(c *gin.Context) { c.Set(common.GIN_CTX_CONFIG_CONFIG, sc) })
 	r.POST("/login", UserLogin)
+	r.GET("/auth/methods", GetLoginMethods)
 	r.GET("/auth/oidc/login", GetOidcLoginUrl)
 	r.POST("/auth/oidc/callback", OidcCallback)
 	r.GET("/auth/dingtalk/login", GetDingTalkLoginUrl)
@@ -401,5 +402,12 @@ func TestPasswordsAreNotLogged(t *testing.T) {
 		if strings.Contains(string(raw), "secret-") {
 			t.Errorf("日志中出现了密码: %s", e.Message)
 		}
+	}
+}
+
+func TestLoginMethods(t *testing.T) {
+	r := setupLoginTest(t, &config.ServerConfig{OIDC: &config.KeycloakOIDC{Enable: true, ClientSecret: "s"}})
+	if got := call(t, r, "GET", "/auth/methods", nil, nil); string(got.Result) != `{"dingtalk":false,"oidc":true}` {
+		t.Fatalf("登录方式不正确: %s", got.Result)
 	}
 }

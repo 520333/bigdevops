@@ -15,6 +15,7 @@ func ConfigRouter(r *gin.Engine) {
 	base.GET("/long", longRequest)
 	base.POST("/login", middleware.AuditLogMiddleWare(), UserLogin)
 	base.GET("/logout", middleware.AuditLogMiddleWare(), UserLogout)
+	base.GET("/auth/methods", GetLoginMethods)    // 登录页显示哪些单点登录方式
 	base.GET("/auth/oidc/login", GetOidcLoginUrl) // sso单点登录
 	base.POST("/auth/oidc/callback", OidcCallback)
 	base.GET("/auth/dingtalk/login", GetDingTalkLoginUrl) // 钉钉单点登录

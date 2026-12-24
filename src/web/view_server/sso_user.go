@@ -1,15 +1,28 @@
 package view_server
 
 import (
+	"bigdevops/src/common"
+	"bigdevops/src/config"
 	"bigdevops/src/models"
 	"fmt"
 	"strings"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
 	defaultRoleValue = "user"
 	noRoleMsg        = "账号没有可用的角色，请联系管理员分配角色后再登录"
 )
+
+// GetLoginMethods GET /auth/methods - 返回已启用的单点登录方式，只返回开关，不含任何配置
+func GetLoginMethods(c *gin.Context) {
+	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
+	common.OkWithData(gin.H{
+		ssoProviderOidc:     sc.OIDC != nil && sc.OIDC.Enable,
+		ssoProviderDingTalk: sc.DingTalkSSOC != nil && sc.DingTalkSSOC.Enable,
+	}, c)
+}
 
 // 以下查找函数只使用能确认是同一个人的信息。
 // 姓名会重复，也可能由本人修改，不能用来关联账号，否则会登录到别人的账号上。

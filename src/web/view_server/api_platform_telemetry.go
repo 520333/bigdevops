@@ -12,11 +12,11 @@ import (
 )
 
 type PlatformTelemetryResp struct {
-	Clusters     int64   `json:"clusters"`     // 纳管集群数
-	Pods         int64   `json:"pods"`         // 运行容器数
-	PipelineRuns int64   `json:"pipelineRuns"` // 流水线构建次数
-	AlertRate    float64 `json:"alertRate"`    // 告警收敛率 (如 94.8)
-	UpdatedAt    int64   `json:"updatedAt"`    // 毫秒时间戳
+	Clusters     int64    `json:"clusters"`     // 纳管集群数
+	Pods         int64    `json:"pods"`         // 运行容器数
+	PipelineRuns int64    `json:"pipelineRuns"` // 流水线构建次数
+	AlertRate    *float64 `json:"alertRate"`    // 告警收敛率 (如 94.8)，没有告警数据时为 null
+	UpdatedAt    int64    `json:"updatedAt"`    // 毫秒时间戳
 }
 
 // 内存快照缓存，避免频繁冲击数据库和 K8s API Server
@@ -92,11 +92,12 @@ func calculateTelemetry(c *gin.Context) PlatformTelemetryResp {
 	_ = models.Db.Model(&models.MonitorAlertManagerEvent{}).Select("COALESCE(SUM(event_times), 0)").Scan(&totalTriggerTimes).Error
 	_ = models.Db.Model(&models.MonitorAlertManagerEvent{}).Count(&uniqueEventCount).Error
 
-	alertRate := 94.8
+	var alertRate *float64
 	if totalTriggerTimes > 0 && uniqueEventCount > 0 && totalTriggerTimes >= uniqueEventCount {
 		computedRate := (1.0 - float64(uniqueEventCount)/float64(totalTriggerTimes)) * 100.0
 		if computedRate >= 0 && computedRate <= 100 {
-			alertRate = math.Round(computedRate*10) / 10
+			rounded := math.Round(computedRate*10) / 10
+			alertRate = &rounded
 		}
 	}
 
