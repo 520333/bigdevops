@@ -92,7 +92,11 @@ func (s *JobExecServer) TaskReport(ctx context.Context, in *pbms.TaskReportReque
 
 	// 遍历task转化为 proto
 	for _, task := range tasks {
-		task := task
+		// 缓存最多会晚一轮，下发前按最新状态再确认一次，避免终止后机器才开始执行
+		action, ok := s.assignAction(task.ID, in.GetIp())
+		if !ok {
+			continue
+		}
 
 		pt := &pbms.TaskAssignOne{
 			Id:                 int32(task.ID),
@@ -100,10 +104,13 @@ func (s *JobExecServer) TaskReport(ctx context.Context, in *pbms.TaskReportReque
 			ScriptContext:      task.ScriptContent,
 			Account:            task.Account,
 			Args:               task.Args,
-			Action:             task.Action,
+			Action:             action,
 			Lang:               task.Lang,
 		}
 		finalTasks = append(finalTasks, pt)
+		if action == common.AGENT_TASK_ACTION_KILL {
+			continue
+		}
 
 		// 新建结果表 status设置为running 目的是下次cache中就没有这个任务了
 		dbJobResult := &models.JobResult{
@@ -125,4 +132,24 @@ func (s *JobExecServer) TaskReport(ctx context.Context, in *pbms.TaskReportReque
 
 	resp.Tasks = finalTasks
 	return
+}
+
+// assignAction 决定给这台机器下发什么动作，ok 为 false 表示不需要下发
+func (s *JobExecServer) assignAction(taskID uint, ip string) (action string, ok bool) {
+	task, err := models.GetJobTaskById(int(taskID))
+	if err != nil {
+		s.SC.Logger.Error("下发任务前查询任务状态失败", zap.Error(err), zap.Any("任务id", taskID))
+		return "", false
+	}
+	switch task.Status {
+	case common.JOB_STATUS_RUNNING:
+		return common.AGENT_TASK_ACTION_START, true
+	case common.JOB_STATUS_KILLING:
+		// 只终止正在执行的机器。没有执行过的机器不发，旧版 Agent 会把它当成新任务
+		result, err := models.GetJobResultByJobIdAndHostIp(int(taskID), ip)
+		if err == nil && result.Status == common.AGENT_TASK_STATUS_RUNNING {
+			return common.AGENT_TASK_ACTION_KILL, true
+		}
+	}
+	return "", false
 }

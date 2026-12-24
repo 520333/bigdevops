@@ -1564,6 +1564,25 @@ type MergeRequest struct {
 	Author       string `json:"author"`
 	Status       string `json:"status"` // pending, merged, closed
 	Time         string `json:"time"`
+	MergeState   string `json:"mergeState"` // 能否合并：ok 可以，conflict 有冲突，unknown 平台没有确认
+}
+
+func gitlabMergeState(hasConflicts bool, detailedStatus string) string {
+	switch {
+	case hasConflicts || detailedStatus == "conflict":
+		return "conflict"
+	case detailedStatus == "mergeable":
+		return "ok"
+	}
+	return "unknown"
+}
+
+// giteaMergeState Gitea 不能合并时没有说明原因，可能是冲突，也可能还在检查
+func giteaMergeState(mergeable bool) string {
+	if mergeable {
+		return "ok"
+	}
+	return "unknown"
 }
 
 type DoMergeRequestReq struct {
@@ -1655,6 +1674,7 @@ func getMergeRequests(c *gin.Context) {
 					Author:       mr.Author.Name,
 					Status:       status,
 					Time:         mr.UpdatedAt.Format("2006-01-02 15:04:05"),
+					MergeState:   gitlabMergeState(mr.HasConflicts, mr.DetailedMergeStatus),
 				})
 			}
 			if resp.NextPage == 0 {
@@ -1725,6 +1745,7 @@ func getMergeRequests(c *gin.Context) {
 					Author:       authorName,
 					Status:       status,
 					Time:         pr.Updated.Format("2006-01-02 15:04:05"),
+					MergeState:   giteaMergeState(pr.Mergeable),
 				})
 			}
 
@@ -1814,8 +1835,13 @@ func mergeMergeRequest(c *gin.Context) {
 
 		if req.DeleteSourceBranch {
 			pr, _, err := client.GetPullRequest(owner, repoName, int64(req.MRID))
-			if err == nil && pr.Head != nil {
-				client.DeleteRepoBranch(owner, repoName, pr.Head.Name)
+			// 来自 Fork 的源分支不在本仓库，按名称删除会误删本仓库的同名分支
+			if err == nil && pr.Head != nil && pr.Base != nil && pr.Head.RepoID == pr.Base.RepoID {
+				_, _, err = client.DeleteRepoBranch(owner, repoName, pr.Head.Ref)
+			}
+			if err != nil {
+				common.OkWithMessage(fmt.Sprintf("合并成功，但源分支删除失败: %v", err), c)
+				return
 			}
 		}
 

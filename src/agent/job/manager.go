@@ -118,10 +118,11 @@ func (tm *TaskManager) AssignTask(resp *pbms.TaskReportResponse) {
 				//tm.LM[localT.Id] = localT
 				continue // 恢复到内存后即可跳过，无需重新执行
 			}
-			//if t.Action == common.AGENT_TASK_ACTION_KILL || t.Action == common.AGENT_TASK_ACTION_STOP {
-			//	tm.Sc.Logger.Warn("收到陌生任务的Kill指令，已忽略", zap.Int32("taskId", t.Id))
-			//	continue
-			//}
+			// 没有执行过的任务收到终止指令，直接忽略，不能当成新任务启动
+			if t.Action == common.AGENT_TASK_ACTION_KILL || t.Action == common.AGENT_TASK_ACTION_STOP {
+				tm.Sc.Logger.Warn("收到陌生任务的终止指令，已忽略", zap.Int32("taskId", t.Id))
+				continue
+			}
 			// 真正的全新任务，正常初始化
 			localT = &Task{
 				Id:                 int(t.Id),

@@ -311,9 +311,7 @@ func actionJobExecTaskOne(c *gin.Context) {
 		return
 	}
 
-	if action == common.AGENT_TASK_ACTION_KILL {
-		dbObj.Action = common.AGENT_TASK_ACTION_KILL
-	}
+	dbObj.Action = action
 
 	// ==========================================
 	// 💡 补充记录任务流 到 ActualFlowData json

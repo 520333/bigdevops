@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -192,53 +193,60 @@ func (t *Task) Prepare() (err error) {
 	return nil
 }
 
-// Kill 紧急kill
+// Kill 紧急终止。只处理正在执行的任务，服务端会一直重发，直到任务不再是执行中
 func (t *Task) Kill() {
+	t.Lock()
+	defer t.Unlock()
+	if t.Status != common.AGENT_TASK_STATUS_RUNNING || t.Cmd == nil || t.Cmd.Process == nil {
+		return
+	}
 	t.Sc.Logger.Info("任务准备kill", zap.Any("任务id", t.Id), zap.Any("进程id", t.Cmd.Process.Pid))
-	// 2. 标记任务状态为 killed
-	t.Status = common.AGENT_TASK_STATUS_KILLED
-	syscall.Kill(-t.Cmd.Process.Pid, syscall.SIGKILL)
+	killTree(t.Cmd.Process.Pid)
 }
 
-// Kill 紧急kill (安全版)
-//func (t *Task) Kill() {
-//	t.Lock()
-//	defer t.Unlock()
-//
-//	// 🚀 安全防线 1：只有状态依然是 running 时，才允许击杀
-//	if t.Status != common.AGENT_TASK_STATUS_RUNNING {
-//		t.Sc.Logger.Warn("任务未处于运行状态，无需kill", zap.Int("任务id", t.Id), zap.String("当前状态", t.Status))
-//		return
-//	}
-//
-//	// 🚀 安全防线 2：防空指针。如果 Cmd 为空，说明这是 Agent 重启后从磁盘恢复的死任务
-//	if t.Cmd == nil || t.Cmd.Process == nil {
-//		t.Sc.Logger.Warn("任务进程对象不存在(可能已重启)，无法执行强杀", zap.Int("任务id", t.Id))
-//		// 既然找不到进程，就把它强制标记为 failed，防止它一直卡在 running 状态
-//		t.Status = common.AGENT_TASK_STATUS_FAILED
-//		return
-//	}
-//
-//	t.Sc.Logger.Info("接收到手动 Kill 指令，准备强杀整个进程组", zap.Int("任务id", t.Id), zap.Int("进程组id", -t.Cmd.Process.Pid))
-//
-//	// 执行进程组强制击杀
-//	err := syscall.Kill(-t.Cmd.Process.Pid, syscall.SIGKILL)
-//	if err != nil {
-//		// 屏蔽 "no such process" 报错，因为这说明进程自己已经跑完退出了
-//		if strings.Contains(err.Error(), "no such process") {
-//			t.Sc.Logger.Info("进程已自行结束，无需强杀", zap.Int("任务id", t.Id))
-//		} else {
-//			t.Sc.Logger.Error("进程组强杀失败", zap.Error(err), zap.Int("任务id", t.Id))
-//		}
-//	} else {
-//		t.Sc.Logger.Info("进程组强杀信号发送成功", zap.Int("任务id", t.Id))
-//	}
-//}
+// killTree 终止进程和它的所有子孙进程。
+// 非 root 账号通过 su -c 执行，su 会为脚本新建会话，只终止进程组时脚本仍会继续运行
+func killTree(pid int) {
+	pids := append([]int{pid}, descendants(pid)...)
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	for _, p := range pids {
+		_ = syscall.Kill(p, syscall.SIGKILL)
+	}
+}
+
+// descendants 从 /proc 查找所有子孙进程
+func descendants(root int) (pids []int) {
+	children := map[int][]int{}
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, stat := range stats {
+		data, err := os.ReadFile(stat)
+		if err != nil {
+			continue
+		}
+		// 格式：pid (进程名) 状态 ppid ...，进程名里可能有空格和括号
+		s := string(data)
+		var state string
+		var ppid int
+		if _, err := fmt.Sscan(s[strings.LastIndex(s, ")")+1:], &state, &ppid); err != nil {
+			continue
+		}
+		pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(stat)))
+		children[ppid] = append(children[ppid], pid)
+	}
+	queue := []int{root}
+	for len(queue) > 0 {
+		next := children[queue[0]]
+		queue = append(queue[1:], next...)
+		pids = append(pids, next...)
+	}
+	return pids
+}
 
 // Start 直接context版本
 func (t *Task) Start() error {
 	err := t.Prepare()
 	if err != nil {
+		t.SetStatus(common.AGENT_TASK_STATUS_FAILED)
 		t.Sc.Logger.Error("任务准备失败", zap.Error(err), zap.Int("id", t.Id))
 		return err
 	}
@@ -291,10 +299,16 @@ func (t *Task) Start() error {
 	cmd.Stderr = &t.Stderr
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	t.Cmd = cmd
 
+	t.Lock()
+	t.Cmd = cmd
 	err = cmd.Start()
-	t.SetStatus(common.AGENT_TASK_STATUS_RUNNING)
+	if err != nil {
+		t.Status = common.AGENT_TASK_STATUS_FAILED
+	} else {
+		t.Status = common.AGENT_TASK_STATUS_RUNNING
+	}
+	t.Unlock()
 	if err != nil {
 		cancel()
 		t.Sc.Logger.Error("任务Start失败", zap.Error(err), zap.Any("任务id", t.Id))
@@ -305,7 +319,7 @@ func (t *Task) Start() error {
 	go func() {
 		<-ctx.Done()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			killTree(cmd.Process.Pid)
 		}
 	}()
 

@@ -48,13 +48,15 @@ func (obj *JobResult) JudgeByOnErrorStrategy() error {
 		return nil
 	}
 
+	// 正在人工终止时，机器被停掉是预期结果，不再按错误策略改状态，否则其他机器收不到终止指令
+	if dbJobTask.Status == common.JOB_STATUS_KILLING || dbJobTask.Status == common.JOB_STATUS_KILLED {
+		return nil
+	}
+
 	switch dbJobTask.OnErrorStrategy {
 	case common.JOB_ONERROR_STRATEGY_IGNORE:
 		return nil
 	case common.JOB_ONERROR_STRATEGY_PAUSE:
-		if dbJobTask.Action == common.AGENT_TASK_ACTION_KILL {
-			return nil
-		}
 		dbJobTask.Status = common.JOB_STATUS_PAUSED
 		return dbJobTask.UpdateOne()
 	case common.JOB_ONERROR_STRATEGY_STOP:

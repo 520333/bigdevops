@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -1296,7 +1297,7 @@ func getK8sPodFileList(c *gin.Context) {
 		execPath = execPath + "/"
 	}
 
-	cmdStr := fmt.Sprintf("ls -laL --time-style=long-iso '%s' || ls -laL '%s' || ls -la --time-style=long-iso '%s' || ls -la '%s' || /bin/ls -la '%s' || /usr/bin/ls -la '%s' || busybox ls -la '%s'", execPath, execPath, execPath, execPath, execPath, execPath, execPath)
+	cmdStr := fmt.Sprintf("ls -laL --time-style=long-iso %[1]s || ls -laL %[1]s || ls -la --time-style=long-iso %[1]s || ls -la %[1]s || /bin/ls -la %[1]s || /usr/bin/ls -la %[1]s || busybox ls -la %[1]s", shellQuote(execPath))
 
 	stdoutBytes, stderrBytes, err := execContainerShellCmd(c, clusterName, namespace, name, container, cmdStr, nil)
 	if err != nil && len(stdoutBytes) == 0 {
@@ -1389,7 +1390,7 @@ func uploadK8sPodFile(c *gin.Context) {
 	defer fileStream.Close()
 
 	destFilePath := filepath.ToSlash(filepath.Join(targetDir, fileHeader.Filename))
-	cmdStr := fmt.Sprintf("cat > '%s'", destFilePath)
+	cmdStr := "cat > " + shellQuote(destFilePath)
 
 	_, stderrBytes, err := execContainerShellCmd(c, clusterName, namespace, name, container, cmdStr, fileStream)
 	if err != nil || len(stderrBytes) > 0 {
@@ -1443,7 +1444,7 @@ func deleteK8sPodFile(c *gin.Context) {
 		return
 	}
 
-	cmdStr := fmt.Sprintf("rm -rf '%s'", reqObj.Path)
+	cmdStr := "rm -rf " + shellQuote(reqObj.Path)
 
 	_, stderrBytes, err := execContainerShellCmd(c, reqObj.ClusterName, reqObj.Namespace, reqObj.Name, reqObj.Container, cmdStr, nil)
 	if err != nil || len(stderrBytes) > 0 {
@@ -1461,6 +1462,26 @@ func deleteK8sPodFile(c *gin.Context) {
 	}
 
 	common.OkWithMessage(fmt.Sprintf("容器文件 [%s] 已删除", reqObj.Path), c)
+}
+
+// podFileReadLimit 在线查看文件时最多读取的字节数
+const podFileReadLimit = 512 * 1024
+
+// podFileText 把读到的内容转成文本，并标出内容是否不完整、是否不是文本
+func podFileText(data []byte) (content string, truncated, binary bool) {
+	if len(data) > podFileReadLimit {
+		data, truncated = data[:podFileReadLimit], true
+		// 上限可能落在一个多字节字符中间，去掉末尾的半个字符
+		for i := 0; i < utf8.UTFMax-1 && !utf8.Valid(data); i++ {
+			data = data[:len(data)-1]
+		}
+	}
+	return string(data), truncated, !utf8.Valid(data)
+}
+
+// shellQuote 把路径转成一个安全的 Shell 参数，路径里有单引号也不会被当成命令
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // @Summary      在线预览容器内文本文件
@@ -1488,7 +1509,8 @@ func readK8sPodFileContent(c *gin.Context) {
 		return
 	}
 
-	cmdStr := fmt.Sprintf("if [ -d '%s' ]; then echo 'K8S_ERR_IS_DIR'; else head -c 524288 '%s' || cat '%s'; fi", targetPath, targetPath, targetPath)
+	// 多读一个字节，用来判断文件是否超出上限
+	cmdStr := fmt.Sprintf("if [ -d %[1]s ]; then echo 'K8S_ERR_IS_DIR'; else head -c %[2]d %[1]s || cat %[1]s; fi", shellQuote(targetPath), podFileReadLimit+1)
 
 	stdoutBytes, stderrBytes, err := execContainerShellCmd(c, clusterName, namespace, name, container, cmdStr, nil)
 	outStr := strings.TrimSpace(string(stdoutBytes))
@@ -1510,9 +1532,12 @@ func readK8sPodFileContent(c *gin.Context) {
 		return
 	}
 
+	content, truncated, binary := podFileText(stdoutBytes)
 	common.OkWithDetailed(gin.H{
-		"path":    targetPath,
-		"content": string(stdoutBytes),
+		"path":      targetPath,
+		"content":   content,
+		"truncated": truncated, // 只读了前面一部分，不能再保存回去
+		"binary":    binary,    // 不是 UTF-8 文本，保存会损坏内容
 	}, "ok", c)
 }
 
@@ -1546,7 +1571,7 @@ func saveK8sPodFileContent(c *gin.Context) {
 		return
 	}
 
-	cmdStr := fmt.Sprintf("cat > '%s'", reqObj.Path)
+	cmdStr := "cat > " + shellQuote(reqObj.Path)
 
 	reader := strings.NewReader(reqObj.Content)
 	_, stderrBytes, err := execContainerShellCmd(c, reqObj.ClusterName, reqObj.Namespace, reqObj.Name, reqObj.Container, cmdStr, reader)

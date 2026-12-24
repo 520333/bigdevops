@@ -91,84 +91,24 @@ func (cm *CronManager) RunAutoOrderOne(pendingOrder *models.WorkOrderInstance) {
 	}
 }
 
-// RunAutoOrderOnePipeline 执行流水线开通与创建逻辑
+// pipelineOrderTimeout 审批通过后会立即开始创建流水线，超过这个时间还没有结果，说明执行中断了
+const pipelineOrderTimeout = 10 * time.Minute
+
+// RunAutoOrderOnePipeline 处理没有执行完的流水线开通工单。
+// 创建流水线由审批接口触发，这里不重复创建，只把中断的工单标记为失败
 func (cm *CronManager) RunAutoOrderOnePipeline(pendingOrder *models.WorkOrderInstance) {
-	cm.Sc.Logger.Info("[工单自动执行][流水线开通] 开始解析参数并创建流水线", zap.String("标题", pendingOrder.Title))
-	var req struct {
-		GitRepo     string `json:"git_repo"`
-		GitBranch   string `json:"git_branch"`
-		DeployType  string `json:"deploy_type"`
-		ProjectType string `json:"project_type"`
-	}
-
-	if err := json.Unmarshal([]byte(pendingOrder.ActualApiJsonData), &req); err != nil {
-		cm.Sc.Logger.Error("[工单自动执行][流水线开通] json解析失败", zap.Error(err))
-		cm.finishAutoAction(pendingOrder, false, fmt.Sprintf("参数解析失败: %v", err))
+	if time.Since(pendingOrder.UpdatedAt) < pipelineOrderTimeout {
 		return
 	}
-
-	output := fmt.Sprintf("流水线 [%s] 自动化开通配置完成！",
-		pendingOrder.Title)
-
-	cm.finishAutoAction(pendingOrder, true, output)
+	cm.finishAutoAction(pendingOrder, false, "创建流水线时中断，没有执行完成。请先到服务基线确认是否已创建，再重新提交工单")
 }
 
-// RunAutoOrderOneByEcs 执行购买 ECS 逻辑
+// RunAutoOrderOneByEcs 处理虚拟机购买工单。还没有接入云厂商的购买接口，不能自动执行
 func (cm *CronManager) RunAutoOrderOneByEcs(pendingOrder *models.WorkOrderInstance) {
-	var ecsBuyWorkOrderReq models.EcsBuyWorkOrder
-	err := json.Unmarshal([]byte(pendingOrder.ActualApiJsonData), &ecsBuyWorkOrderReq)
-	if err != nil {
-		cm.Sc.Logger.Error("[工单自动执行][购买虚拟机] json解析失败", zap.Error(err))
-		cm.finishAutoAction(pendingOrder, false, fmt.Sprintf("参数解析失败: %v", err))
-		return
-	}
-
-	hostNames := strings.Split(ecsBuyWorkOrderReq.HostNames, "\n")
-	var successMsgs []string
-	var errMsgs []string
-	now := time.Now()
-
-	for index, hostName := range hostNames {
-		hostName = strings.TrimSpace(hostName)
-		if hostName == "" {
-			continue
-		}
-
-		objOne := &models.ResourceEcs{
-			InstanceId:        fmt.Sprintf("i-mock-%d-%d", now.Unix(), index),
-			InstanceName:      hostName,
-			HostName:          hostName,
-			InstanceType:      "ecs.g6.large",
-			Status:            "Running",
-			Cpu:               2,
-			Memory:            8,
-			OSName:            "Ubuntu 22.04 64位",
-			VmType:            1,
-			PrivateIpAddress:  models.StringArray{fmt.Sprintf("172.16.100.%d", 10+index)},
-			PublicIpAddresses: models.StringArray{fmt.Sprintf("47.100.20.%d", 10+index)},
-			CreationTime:      &now,
-		}
-
-		// 🚨 必须生成 Hash，防止唯一索引冲突
-		objOne.Hash = objOne.GenHash()
-
-		err = objOne.CreateOne()
-		if err != nil {
-			errMsgs = append(errMsgs, fmt.Sprintf("机器 [%s] 创建失败: %v", hostName, err))
-		} else {
-			successMsgs = append(successMsgs, fmt.Sprintf("机器 [%s] 创建成功 (IP: %v)", hostName, objOne.PrivateIpAddress[0]))
-			cm.autoBindToStreeNode(objOne, ecsBuyWorkOrderReq.BindNode)
-		}
-	}
-
-	if len(errMsgs) > 0 {
-		cm.finishAutoAction(pendingOrder, false, strings.Join(errMsgs, "\n")+"\n"+strings.Join(successMsgs, "\n"))
-	} else {
-		cm.finishAutoAction(pendingOrder, true, strings.Join(successMsgs, "\n"))
-	}
+	cm.finishAutoAction(pendingOrder, false, "系统还没有接入云厂商的购买接口，没有创建虚拟机，请联系运维人工处理")
 }
 
-// finishAutoAction 负责修改流转记录，并推进工单状态，防止死循环
+// finishAutoAction 记录执行结果并结束工单，失败的工单不会自动重试
 func (cm *CronManager) finishAutoAction(order *models.WorkOrderInstance, isSuccess bool, output string) {
 	var flowNodes []map[string]interface{}
 	_ = json.Unmarshal([]byte(order.ActualFlowData), &flowNodes)
@@ -190,39 +130,21 @@ func (cm *CronManager) finishAutoAction(order *models.WorkOrderInstance, isSucce
 	if isSuccess {
 		order.Status = common.WORKORDER_INSTANCE_FINISHED
 	} else {
-		order.Status = common.WORKORDER_INSTANCE_PENDING_ACTION
+		order.Status = common.WORKORDER_INSTANCE_APPROVAL_REJECT
 	}
 
-	if err := order.UpdateOne(); err != nil {
+	// 用 map 更新，结构体更新会跳过空字符串，当前节点清不掉。
+	// 只更新仍在等待执行的工单，避免覆盖刚写入的结果
+	err := models.Db.Model(&models.WorkOrderInstance{}).
+		Where("id = ? AND status = ?", order.ID, common.WORKORDER_INSTANCE_PENDING_ACTION).
+		Updates(map[string]interface{}{
+			"status":            order.Status,
+			"current_flow_node": order.CurrentFlowNode,
+			"actual_flow_data":  order.ActualFlowData,
+		}).Error
+	if err != nil {
 		cm.Sc.Logger.Error("自动执行后更新数据库状态失败", zap.Error(err))
 	} else {
 		cm.Sc.Logger.Info("🤖 自动执行工单已收尾", zap.String("标题", order.Title), zap.Bool("成功", isSuccess))
-	}
-}
-
-func (cm *CronManager) autoBindToStreeNode(ecs *models.ResourceEcs, bindNodeTitle string) {
-	if bindNodeTitle == "" {
-		cm.Sc.Logger.Warn("[工单自动执行] 工单未指定绑定节点，跳过绑定")
-		return
-	}
-
-	// 1. 根据节点名称查找到该 StreeNode 对象
-	var streeNode models.StreeNode
-	err := models.Db.Where("title = ?", bindNodeTitle).First(&streeNode).Error
-	if err != nil {
-		cm.Sc.Logger.Error("[工单自动执行] 绑定失败，找不到对应服务树节点",
-			zap.String("节点名称", bindNodeTitle), zap.Error(err))
-		return
-	}
-
-	// 2. 使用 GORM 的 Association 进行绑定
-	// 这里使用 Replace，确保该机器只关联这个节点（也可以用 Append）
-	err = models.Db.Model(ecs).Association("BindNodes").Append(&streeNode)
-	if err != nil {
-		cm.Sc.Logger.Error("[工单自动执行] 绑定 ECS 到服务树失败", zap.Error(err))
-	} else {
-		cm.Sc.Logger.Info("[工单自动执行] ✅ 机器已成功自动绑定到服务树节点",
-			zap.String("ECS", ecs.InstanceName),
-			zap.String("节点", bindNodeTitle))
 	}
 }
