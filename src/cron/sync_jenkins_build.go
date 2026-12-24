@@ -19,16 +19,41 @@ const (
 	jenkinsBuildSyncTimeout  = 2 * time.Minute
 	jenkinsBuildFirstLimit   = 100 // 启动后首次同步，每个任务补录的构建数
 	jenkinsBuildLimit        = 20
-	jenkinsBuildBackfill     = 30 * 24 * time.Hour
+	jenkinsBuildBackfill     = 90 * 24 * time.Hour
 	jenkinsBuildRetention    = 180 * 24 * time.Hour
 )
 
+type jenkinsChangeSet struct {
+	Items []struct {
+		Timestamp int64 `json:"timestamp"`
+	} `json:"items"`
+}
+
 type jenkinsBuildNode struct {
-	Number    int64   `json:"number"`
-	Result    string  `json:"result"`
-	Timestamp int64   `json:"timestamp"`
-	Duration  float64 `json:"duration"`
-	Building  bool    `json:"building"`
+	Number     int64              `json:"number"`
+	Result     string             `json:"result"`
+	Timestamp  int64              `json:"timestamp"`
+	Duration   float64            `json:"duration"`
+	Building   bool               `json:"building"`
+	ChangeSet  jenkinsChangeSet   `json:"changeSet"`  // 自由风格任务
+	ChangeSets []jenkinsChangeSet `json:"changeSets"` // 流水线任务
+}
+
+// firstCommitAt 本次构建包含的最早一次提交的时间，没有新提交时为 nil
+func (b *jenkinsBuildNode) firstCommitAt() *time.Time {
+	var first int64
+	for _, cs := range append(b.ChangeSets, b.ChangeSet) {
+		for _, item := range cs.Items {
+			if item.Timestamp > 0 && (first == 0 || item.Timestamp < first) {
+				first = item.Timestamp
+			}
+		}
+	}
+	if first == 0 {
+		return nil
+	}
+	t := time.UnixMilli(first)
+	return &t
 }
 
 // jenkinsJobNode 文件夹和任务共用的结构，文件夹带有下级 jobs
@@ -89,7 +114,7 @@ func syncJenkinsBuilds(ctx context.Context, instanceId uint, client *gojenkins.J
 	}
 
 	// 一次请求取回所有任务的近期构建，最多支持 5 层文件夹
-	fields := fmt.Sprintf("name,builds[number,result,timestamp,duration,building]{0,%d}", limit)
+	fields := fmt.Sprintf("name,builds[number,result,timestamp,duration,building,changeSet[items[timestamp]],changeSets[items[timestamp]]]{0,%d}", limit)
 	tree := "jobs[" + fields + "]"
 	for i := 0; i < 5; i++ {
 		tree = "jobs[" + fields + "," + tree + "]"
@@ -106,9 +131,12 @@ func syncJenkinsBuilds(ctx context.Context, instanceId uint, client *gojenkins.J
 	collectJenkinsBuilds(root.Jobs, "", buildsByPath)
 
 	since := time.Now().Add(-jenkinsBuildBackfill)
-	finished, err := finishedBuilds(instanceId, since)
-	if err != nil {
-		return err
+	// 首次同步时全部重写一遍，补齐旧版本没有保存的字段
+	var finished map[[2]int64]bool
+	if limit < jenkinsBuildFirstLimit {
+		if finished, err = finishedBuilds(instanceId, since); err != nil {
+			return err
+		}
 	}
 	var records []*models.JenkinsBuildRecord
 	for _, job := range jobs {
@@ -132,6 +160,7 @@ func syncJenkinsBuilds(ctx context.Context, instanceId uint, client *gojenkins.J
 			}
 			records = append(records, &models.JenkinsBuildRecord{
 				JobID: job.ID, BuildNumber: b.Number, Result: result, StartTime: start, Duration: int64(b.Duration),
+				CommitAt: b.firstCommitAt(),
 			})
 		}
 	}

@@ -81,8 +81,9 @@ type DashboardOverviewResp struct {
 // getDashboardOverviewData 工作台总览
 //
 // 默认返回总览，days=7|30 指定趋势天数。以下两种明细也走这个地址，已有角色不需要重新授权：
-//   - view=builds   构建记录，可用 date(2006-01-02) 和 result 过滤
+//   - view=builds   构建记录，可用 date(2006-01-02)、result、jobId、env、project 过滤
 //   - view=services 当前状态为 result 的服务
+//   - view=efficiency 效能度量，见 api_efficiency.go
 func getDashboardOverviewData(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 	userName := c.MustGet(common.GIN_CTX_JWT_USER_NAME).(string)
@@ -111,7 +112,27 @@ func getDashboardOverviewData(c *gin.Context) {
 				return
 			}
 		}
-		resp, err = dashboardBuilds(jobs, day, c.Query("result"), dashboardDrillLimit)
+		scoped := func() *gorm.DB {
+			q := jobs()
+			if id := c.Query("jobId"); id != "" {
+				q = q.Where("id = ?", id)
+			}
+			if env, ok := c.GetQuery("env"); ok && env != "" {
+				q = q.Where("deploy_env = ?", env)
+			}
+			if project := c.Query("project"); project != "" {
+				q = q.Where("project_name = ?", project)
+			}
+			return q
+		}
+		resp, err = dashboardBuilds(scoped, day, c.Query("result"), dashboardDrillLimit)
+	case "efficiency":
+		days, _ := strconv.Atoi(c.Query("days"))
+		env, envSet := c.GetQuery("env")
+		if !envSet {
+			env = efficiencyAutoEnv
+		}
+		resp, err = efficiencyOverview(jobs, days, env, c.Query("project"), time.Now())
 	case "services":
 		resp, err = dashboardServices(jobs, c.Query("result"))
 	default:

@@ -41,7 +41,9 @@ func TestSyncJenkinsBuilds(t *testing.T) {
 	build := func(n int64, result string, ago time.Duration) map[string]interface{} {
 		return map[string]interface{}{"number": n, "result": result, "building": result == "", "duration": 1500, "timestamp": now.Add(-ago).UnixMilli()}
 	}
-	builds := []interface{}{build(12, "", time.Minute), build(11, "FAILURE", 48*time.Hour), build(10, "SUCCESS", 40*24*time.Hour)}
+	builds := []interface{}{build(12, "", time.Minute), build(11, "FAILURE", 48*time.Hour), build(10, "SUCCESS", 100*24*time.Hour)}
+	builds[1].(map[string]interface{})["changeSets"] = []interface{}{map[string]interface{}{"items": []interface{}{
+		map[string]interface{}{"timestamp": now.Add(-50 * time.Hour).UnixMilli()}, map[string]interface{}{"timestamp": now.Add(-60 * time.Hour).UnixMilli()}}}}
 	status := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/json" || r.URL.Query().Get("tree") == "" {
@@ -65,7 +67,10 @@ func TestSyncJenkinsBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := records(); len(got) != 3 || got[0].BuildNumber != 11 || got[0].Result != "FAILURE" || got[1].Result != "BUILDING" || got[2].JobID != queued.ID {
-		t.Fatalf("应写入 3 条，忽略 30 天前和未纳管的: %+v", got)
+		t.Fatalf("应写入 3 条，忽略 90 天前和未纳管的: %+v", got)
+	}
+	if at := records()[0].CommitAt; at == nil || !at.Equal(now.Add(-60*time.Hour)) || records()[1].CommitAt != nil {
+		t.Fatalf("应保存最早一次提交的时间: %v", at)
 	}
 	if j := job(api.ID); j.Status != "BUILDING" || j.Count != 12 || j.DeployEnv != "prod" {
 		t.Fatalf("服务状态应更新且不改配置: %+v", j)
