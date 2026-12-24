@@ -90,6 +90,7 @@ const (
 	K8S_YAMLTASK_STATUS_APPLIED = "applied"
 	K8S_YAMLTASK_STATUS_FAILED  = "failed"
 
+	// INITPWD 旧版本给单点登录账号设置的统一初始密码。只用于识别并拒绝它，不要再用来创建账号
 	INITPWD = "Dev@2027.."
 )
 

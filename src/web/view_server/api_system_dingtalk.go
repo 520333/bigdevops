@@ -7,7 +7,6 @@ import (
 	"bigdevops/src/web/middleware"
 	"fmt"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -161,10 +160,17 @@ func GetDingTalkLoginUrl(c *gin.Context) {
 		return
 	}
 
+	state, err := newSsoState(c, ssoProviderDingTalk)
+	if err != nil {
+		common.ReqBadFailWithMessage("生成登录状态失败", c)
+		return
+	}
+
 	authUrl := fmt.Sprintf(
-		"https://login.dingtalk.com/oauth2/auth?client_id=%s&response_type=code&scope=openid&redirect_uri=%s&state=dingtalk_sso&prompt=consent",
+		"https://login.dingtalk.com/oauth2/auth?client_id=%s&response_type=code&scope=openid&redirect_uri=%s&state=%s&prompt=consent",
 		sc.DingTalkSSOC.ClientID,
 		url.QueryEscape(sc.DingTalkSSOC.RedirectURI),
+		url.QueryEscape(state),
 	)
 
 	common.OkWithData(gin.H{"url": authUrl}, c)
@@ -186,6 +192,12 @@ func DingTalkCallback(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 	if sc.DingTalkSSOC == nil || !sc.DingTalkSSOC.Enable {
 		common.ReqBadFailWithMessage("钉钉单点登录未开启", c)
+		return
+	}
+
+	if !checkSsoState(c, ssoProviderDingTalk, req.State) {
+		models.RecordLoginLog(c, "", "", "钉钉扫码", 0, "state 校验失败")
+		common.ReqBadFailWithMessage(ssoStateInvalidMsg, c)
 		return
 	}
 
@@ -295,57 +307,17 @@ func DingTalkCallback(c *gin.Context) {
 	}
 
 	// 5. 账号查找与匹配 (专属钉钉号匹配，彻底与 Keycloak 隔离，互不干扰)
-	var dbUser *models.SystemUser
+	// 5.1 先按钉钉号查找已绑定用户，再按钉钉返回的手机号关联老员工账号；不按姓名匹配
+	dbUser := findUserByDingTalk(enterpriseUserId, userInfo.UnionId, mobile)
 
-	// 5.1 顶级优先：通过专属钉钉号 (DingTalkUserId / DingTalkUnionId) 精准查找已绑定用户
-	if enterpriseUserId != "" || userInfo.UnionId != "" {
-		var u models.SystemUser
-		query := models.Db
-		if enterpriseUserId != "" && userInfo.UnionId != "" {
-			query = query.Where("ding_talk_user_id = ? OR ding_talk_union_id = ?", enterpriseUserId, userInfo.UnionId)
-		} else if enterpriseUserId != "" {
-			query = query.Where("ding_talk_user_id = ?", enterpriseUserId)
-		} else {
-			query = query.Where("ding_talk_union_id = ?", userInfo.UnionId)
-		}
-		if query.First(&u).Error == nil {
-			dbUser = &u
-		}
-	}
-
-	// 5.2 次级匹配：若尚未绑定钉钉字段，通过真实手机号关联老员工账号完成绑定
-	if dbUser == nil && mobile != "" {
-		var u models.SystemUser
-		if models.Db.Where("mobile = ?", mobile).First(&u).Error == nil {
-			dbUser = &u
-		}
-	}
-
-	// 5.3 智能关联：若本地已有未绑定钉钉的同名用户 (如 Keycloak 创建的 dawn)，自动认领绑定，绝不新建 manager4123 账号
-	if dbUser == nil && realName != "" {
-		var matchedUsers []models.SystemUser
-		if models.Db.Where("real_name = ? AND (ding_talk_user_id IS NULL OR ding_talk_user_id = '')", realName).Find(&matchedUsers).Error == nil {
-			if len(matchedUsers) >= 1 {
-				// 优先选取非临时命名的主账号 (排除以纯中文或 manager/dd_ 命名的老记录)
-				selectedIndex := 0
-				for i, u := range matchedUsers {
-					if u.Username != realName && !strings.HasPrefix(u.Username, "manager") && !strings.HasPrefix(u.Username, "dd_") {
-						selectedIndex = i
-						break
-					}
-				}
-				dbUser = &matchedUsers[selectedIndex]
-				sc.Logger.Info("钉钉登录成功关联到已有本地主账号，将写入钉钉号",
-					zap.String("username", dbUser.Username),
-					zap.String("real_name", realName),
-					zap.String("dingTalkUserId", enterpriseUserId),
-				)
-			}
-		}
-	}
-
-	// 5.4 若依然不存在，自动为新员工创建专属账号并写入钉钉号
+	// 5.2 若依然不存在，自动为新员工创建专属账号并写入钉钉号
 	if dbUser == nil {
+		passwordHash, err := common.RandomPasswordHash()
+		if err != nil {
+			sc.Logger.Error("钉钉SSO生成随机密码失败", zap.Error(err))
+			common.ReqBadFailWithMessage("钉钉SSO自动开户失败", c)
+			return
+		}
 		newUser := &models.SystemUser{
 			Username:        targetUsername,
 			RealName:        realName,
@@ -356,25 +328,17 @@ func DingTalkCallback(c *gin.Context) {
 			DingTalkUnionId: userInfo.UnionId,
 			Enable:          1, // 正常启用
 			HomePath:        "/dashboard/analysis",
-			Password:        common.BcryptHash(common.INITPWD),
+			Password:        passwordHash,
 		}
 		if err := newUser.CreateOne(); err != nil {
 			sc.Logger.Error("钉钉SSO自动创建用户失败", zap.Error(err))
 			common.ReqBadFailWithMessage(fmt.Sprintf("钉钉SSO自动开户失败: %v", err), c)
 			return
 		}
-		dbUser, _ = models.GetUserByUsername(targetUsername)
-
-		// 默认分配普通用户角色 (user)
-		var rolesToAssign []*models.SystemRole
-		if defaultRole, err := models.GetRoleByRoleValue("user"); err == nil {
-			rolesToAssign = append(rolesToAssign, defaultRole)
-		} else if allRoles, err := models.GetRoleAll(); err == nil && len(allRoles) > 0 {
-			rolesToAssign = append(rolesToAssign, allRoles[0])
-		}
-		if len(rolesToAssign) > 0 && dbUser != nil {
-			_ = dbUser.UpdateOne(rolesToAssign)
-			dbUser, _ = models.GetUserByUsername(targetUsername)
+		if dbUser, err = models.GetUserByUsername(targetUsername); err != nil {
+			sc.Logger.Error("钉钉SSO开户后查询用户失败", zap.Error(err))
+			common.ReqBadFailWithMessage("钉钉SSO自动开户失败", c)
+			return
 		}
 
 		// 记录自动开户审计日志
@@ -424,11 +388,12 @@ func DingTalkCallback(c *gin.Context) {
 
 	// 6.1 若该用户尚未分配任何角色，赋予默认普通用户角色 (user)
 	if len(dbUser.Roles) == 0 {
-		if defaultRole, err := models.GetRoleByRoleValue("user"); err == nil {
-			_ = dbUser.UpdateOne([]*models.SystemRole{defaultRole})
-			if fullUser, err := models.GetUserByUsername(dbUser.Username); err == nil && fullUser != nil {
-				dbUser = fullUser
-			}
+		username := dbUser.Username
+		if dbUser, err = assignDefaultRole(dbUser); err != nil {
+			sc.Logger.Error("钉钉登录分配角色失败", zap.String("username", username), zap.Error(err))
+			models.RecordLoginLog(c, username, realName, "钉钉扫码", 0, "分配角色失败")
+			common.ReqBadFailWithMessage(noRoleMsg, c)
+			return
 		}
 	}
 

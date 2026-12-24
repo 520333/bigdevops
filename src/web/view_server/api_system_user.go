@@ -48,13 +48,38 @@ func UserLogin(c *gin.Context) {
 		}
 	}
 
-	dbUser, err := models.CheckUserPassword(&user)
+	dbUser, err := models.GetLoginUser(user.Username)
 	if err != nil {
-		sc.Logger.Error("登录失败！用户名不存在或者密码错误", zap.Error(err))
-		models.RecordLoginLog(c, user.Username, "", "密码登录", 0, "用户名不存在或者密码错误")
-		common.ReqBadFailWithMessage(fmt.Sprintf("用户不存在或者密码错误 %v", err.Error()), c)
+		sc.Logger.Error("登录时查询用户失败", zap.String("username", user.Username), zap.Error(err))
+		common.ReqBadFailWithMessage("登录失败，请稍后重试", c)
 		return
 	}
+
+	account, clientIP := loginAccountKey(dbUser, user.Username), common.GetRealClientIP(c)
+	if !passwordLoginLimiter.begin(account, clientIP) {
+		sc.Logger.Warn("登录失败次数过多，已暂时限制", zap.String("username", user.Username), zap.String("ip", clientIP))
+		models.RecordLoginLog(c, user.Username, "", "密码登录", 0, "失败次数过多，已暂时限制登录")
+		common.ReqBadFailWithMessage("登录失败次数过多，请 15 分钟后再试", c)
+		return
+	}
+
+	// 账号不存在和密码错误必须返回相同的提示，否则可以用来试探有哪些账号
+	if !models.CheckLoginPassword(dbUser, user.Password) {
+		sc.Logger.Warn("登录失败", zap.String("username", user.Username), zap.Bool("userExists", dbUser != nil))
+		models.RecordLoginLog(c, user.Username, "", "密码登录", 0, "用户名或密码错误")
+		common.ReqBadFailWithMessage("用户名或密码错误", c)
+		return
+	}
+
+	// 旧版本创建的单点登录账号共用一个初始密码，知道它就能登录别人的账号，因此不再接受
+	if user.Password == common.INITPWD {
+		sc.Logger.Warn("拒绝使用统一初始密码登录", zap.String("username", user.Username))
+		models.RecordLoginLog(c, user.Username, "", "密码登录", 0, "账号仍在使用统一初始密码，已拒绝")
+		common.ReqBadFailWithMessage("初始密码已停用，请使用单点登录", c)
+		return
+	}
+
+	passwordLoginLimiter.succeed(account, clientIP)
 	models.TokenNext(dbUser, c)
 }
 
@@ -192,7 +217,7 @@ func createAccount(c *gin.Context) {
 	var reqUser models.SystemUser
 	err := c.ShouldBindJSON(&reqUser)
 	if err != nil {
-		sc.Logger.Error("解析新增用户请求失败", zap.Any("用户", reqUser), zap.Error(err))
+		sc.Logger.Error("解析新增用户请求失败", zap.String("username", reqUser.Username), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -210,7 +235,7 @@ func createAccount(c *gin.Context) {
 	for _, roleValue := range reqUser.RolesFront {
 		dbRole, err := models.GetRoleByRoleValue(roleValue)
 		if err != nil {
-			sc.Logger.Error("根据RolesFront去db中查询角色失败", zap.Any("用户", reqUser), zap.Error(err))
+			sc.Logger.Error("根据RolesFront去db中查询角色失败", zap.String("username", reqUser.Username), zap.Error(err))
 			common.FailWithMessage(err.Error(), c)
 			return
 		}
@@ -223,7 +248,7 @@ func createAccount(c *gin.Context) {
 	reqUser.HomePath = "/dashboard/analysis"
 	err = reqUser.CreateOne()
 	if err != nil {
-		sc.Logger.Error("创建用户错误", zap.Any("菜单", reqUser), zap.Error(err))
+		sc.Logger.Error("创建用户错误", zap.String("username", reqUser.Username), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -281,7 +306,7 @@ func updateAccount(c *gin.Context) {
 	var reqUser models.SystemUser
 	err := c.ShouldBindJSON(&reqUser)
 	if err != nil {
-		sc.Logger.Error("解析编辑用户请求失败", zap.Any("用户", reqUser), zap.Error(err))
+		sc.Logger.Error("解析编辑用户请求失败", zap.String("username", reqUser.Username), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -296,7 +321,7 @@ func updateAccount(c *gin.Context) {
 
 	_, err = models.GetUserById(int(reqUser.ID))
 	if err != nil {
-		sc.Logger.Error("根据id找用户错误", zap.Any("用户", reqUser), zap.Error(err))
+		sc.Logger.Error("根据id找用户错误", zap.String("username", reqUser.Username), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -306,7 +331,7 @@ func updateAccount(c *gin.Context) {
 	for _, roleValue := range reqUser.RolesFront {
 		dbRole, err := models.GetRoleByRoleValue(roleValue)
 		if err != nil {
-			sc.Logger.Error("根据RolesFront去db中查询角色失败", zap.Any("用户", reqUser), zap.Error(err))
+			sc.Logger.Error("根据RolesFront去db中查询角色失败", zap.String("username", reqUser.Username), zap.Error(err))
 			common.FailWithMessage(err.Error(), c)
 			return
 		}
@@ -315,7 +340,7 @@ func updateAccount(c *gin.Context) {
 
 	err = reqUser.UpdateOne(reqUser.Roles)
 	if err != nil {
-		sc.Logger.Error("编辑用户错误", zap.Any("菜单", reqUser), zap.Error(err))
+		sc.Logger.Error("编辑用户错误", zap.String("username", reqUser.Username), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -399,7 +424,7 @@ func changePassword(c *gin.Context) {
 	var reqChange models.ChangePasswordRequest
 	err = c.ShouldBindJSON(&reqChange)
 	if err != nil {
-		sc.Logger.Error("解析修改密码请求失败", zap.Any("用户", reqChange), zap.Error(err))
+		sc.Logger.Error("解析修改密码请求失败", zap.String("username", userName), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
@@ -414,14 +439,14 @@ func changePassword(c *gin.Context) {
 
 	ok := common.BcryptCheck(reqChange.PasswordOld, dbUser.Password)
 	if !ok {
-		sc.Logger.Error("旧密码错误", zap.Any("用户", reqChange), zap.Error(err))
+		sc.Logger.Error("旧密码错误", zap.String("username", userName), zap.Error(err))
 		common.FailWithMessage("旧密码错误", c)
 		return
 	}
 	dbUser.Password = common.BcryptHash(reqChange.PasswordNew)
 	err = dbUser.UpdateOne(dbUser.Roles)
 	if err != nil {
-		sc.Logger.Error("解析修改密码请求失败", zap.Any("菜单", reqChange), zap.Error(err))
+		sc.Logger.Error("解析修改密码请求失败", zap.String("username", userName), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}

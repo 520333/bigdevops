@@ -19,13 +19,14 @@ import (
 
 // KeycloakUserItem Keycloak Admin API 返回的用户结构
 type KeycloakUserItem struct {
-	ID         string                 `json:"id"`
-	Username   string                 `json:"username"`
-	FirstName  string                 `json:"firstName"`
-	LastName   string                 `json:"lastName"`
-	Email      string                 `json:"email"`
-	Enabled    bool                   `json:"enabled"`
-	Attributes map[string]interface{} `json:"attributes"`
+	ID            string                 `json:"id"`
+	Username      string                 `json:"username"`
+	FirstName     string                 `json:"firstName"`
+	LastName      string                 `json:"lastName"`
+	Email         string                 `json:"email"`
+	EmailVerified bool                   `json:"emailVerified"`
+	Enabled       bool                   `json:"enabled"`
+	Attributes    map[string]interface{} `json:"attributes"`
 }
 
 // KeycloakTokenResp 客户端凭证模式获取的访问 Token
@@ -150,7 +151,7 @@ func syncKeycloakUsers(c *gin.Context) {
 
 		enableStatus := 1
 		if !ku.Enabled {
-			enableStatus = 0
+			enableStatus = 2 // 2 表示冻结，登录拦截只认这个值
 		}
 
 		keycloakMobile := extractMobile(ku)
@@ -173,11 +174,12 @@ func syncKeycloakUsers(c *gin.Context) {
 				updates["enable"] = enableStatus
 			}
 
-			// 【自动认领与双向融合】：若当前正式域账号尚未绑定钉钉，检查是否存在先登钉钉产生的孤立临时账号（如 083307555223900180 庄孝宝）
-			if existingUser.DingTalkUserId == "" && realName != "" {
+			// 【自动认领与双向融合】：若当前正式域账号尚未绑定钉钉，检查是否存在先登钉钉产生的孤立临时账号。
+			// 合并会删除对方账号，只能按手机号判断是同一个人，不能按姓名
+			if existingUser.DingTalkUserId == "" && keycloakMobile != "" {
 				var dupUsers []models.SystemUser
-				// 匹配相同真实姓名且带有钉钉绑定的临时用户 (排除自身)
-				if models.Db.Where("id != ? AND real_name = ? AND (ding_talk_user_id IS NOT NULL AND ding_talk_user_id != '')", existingUser.ID, realName).Find(&dupUsers).Error == nil && len(dupUsers) > 0 {
+				// 匹配相同手机号且带有钉钉绑定的临时用户 (排除自身)
+				if models.Db.Where("id != ? AND mobile = ? AND (ding_talk_user_id IS NOT NULL AND ding_talk_user_id != '')", existingUser.ID, keycloakMobile).Find(&dupUsers).Error == nil && len(dupUsers) > 0 {
 					dup := dupUsers[0]
 					updates["ding_talk_user_id"] = dup.DingTalkUserId
 					if dup.DingTalkUnionId != "" {
@@ -207,31 +209,13 @@ func syncKeycloakUsers(c *gin.Context) {
 			}
 		} else {
 			// 本地尚无该 username 账号，检查是否该员工此前曾通过钉钉直接登录过 (避免先登钉钉再同步Keycloak产生两个号)
-			var candidateUser models.SystemUser
-			matched := false
-
-			// ① 优先通过手机号匹配（Keycloak 手机号与钉钉手机号一致）
-			if keycloakMobile != "" {
-				if models.Db.Where("mobile = ?", keycloakMobile).First(&candidateUser).Error == nil {
-					matched = true
-				}
+			// 依次按手机号、已验证的邮箱匹配；不按姓名匹配
+			candidateUser := findUserByMobile(keycloakMobile)
+			if candidateUser == nil {
+				candidateUser = findUserByVerifiedEmail(ku.Email, ku.EmailVerified)
 			}
 
-			// ② 其次通过企业真实邮箱匹配已有账号
-			if !matched && ku.Email != "" && !strings.Contains(ku.Email, "@dingtalk.local") {
-				if models.Db.Where("email = ?", ku.Email).First(&candidateUser).Error == nil {
-					matched = true
-				}
-			}
-
-			// ③ 再次：若本地存在姓名完全一致且已绑定钉钉的临时账号（如 083307555223900180 庄孝宝）
-			if !matched && realName != "" {
-				if models.Db.Where("real_name = ? AND (ding_talk_user_id IS NOT NULL AND ding_talk_user_id != '')", realName).First(&candidateUser).Error == nil {
-					matched = true
-				}
-			}
-
-			if matched {
+			if candidateUser != nil {
 				// 将此前由钉钉登录生成的临时账号，平滑升级为正式 Keycloak 域账号（如将 083307555223900180 更新为 dawn）
 				updates := map[string]interface{}{
 					"username": username,
@@ -248,7 +232,7 @@ func syncKeycloakUsers(c *gin.Context) {
 				if candidateUser.Enable != enableStatus {
 					updates["enable"] = enableStatus
 				}
-				_ = models.Db.Model(&candidateUser).Updates(updates)
+				_ = models.Db.Model(candidateUser).Updates(updates)
 				updatedCount++
 				sc.Logger.Info("同步Keycloak时成功将钉钉登录生成的临时账号升级为正式域账号",
 					zap.String("old_username", candidateUser.Username),
@@ -257,6 +241,11 @@ func syncKeycloakUsers(c *gin.Context) {
 				)
 			} else {
 				// 真正的新账号：自动开户新建
+				passwordHash, hashErr := common.RandomPasswordHash()
+				if hashErr != nil {
+					sc.Logger.Error("同步Keycloak时生成随机密码失败", zap.String("username", username), zap.Error(hashErr))
+					continue
+				}
 				newUser := &models.SystemUser{
 					Username: username,
 					RealName: realName,
@@ -264,7 +253,7 @@ func syncKeycloakUsers(c *gin.Context) {
 					Mobile:   keycloakMobile,
 					Enable:   enableStatus,
 					HomePath: "/dashboard/analysis",
-					Password: common.BcryptHash(common.INITPWD), // 初始临时密码
+					Password: passwordHash,
 				}
 				if cErr := newUser.CreateOne(); cErr == nil {
 					createdCount++

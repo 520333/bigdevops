@@ -11,6 +11,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 	"golang.org/x/oauth2"
 )
 
@@ -38,8 +39,12 @@ func GetOidcLoginUrl(c *gin.Context) {
 		RedirectURL:  sc.OIDC.RedirectURL,
 		Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
 	}
-	// 生产环境 state 建议使用 random string 存入 redis/session 校验防 CSRF
-	authUrl := oauth2Config.AuthCodeURL("random-state-string")
+	state, err := newSsoState(c, ssoProviderOidc)
+	if err != nil {
+		common.ReqBadFailWithMessage("生成登录状态失败", c)
+		return
+	}
+	authUrl := oauth2Config.AuthCodeURL(state)
 	common.OkWithData(gin.H{"url": authUrl}, c)
 }
 
@@ -51,6 +56,15 @@ func OidcCallback(c *gin.Context) {
 		return
 	}
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
+	if sc.OIDC == nil || !sc.OIDC.Enable {
+		common.ReqBadFailWithMessage("OIDC 登录未开启", c)
+		return
+	}
+	if !checkSsoState(c, ssoProviderOidc, req.State) {
+		models.RecordLoginLog(c, "", "", "OIDC单点", 0, "state 校验失败")
+		common.ReqBadFailWithMessage(ssoStateInvalidMsg, c)
+		return
+	}
 	ctx := context.Background()
 	provider, err := oidc.NewProvider(ctx, sc.OIDC.Issuer)
 	if err != nil {
@@ -86,6 +100,7 @@ func OidcCallback(c *gin.Context) {
 	var claims struct {
 		PreferredUsername string   `json:"preferred_username"`
 		Email             string   `json:"email"`
+		EmailVerified     bool     `json:"email_verified"`
 		Name              string   `json:"name"`
 		ZhName            string   `json:"zh_name"`
 		DisplayName       string   `json:"displayName"`
@@ -102,6 +117,10 @@ func OidcCallback(c *gin.Context) {
 	if username == "" {
 		username = claims.Email
 	}
+	if username == "" {
+		common.ReqBadFailWithMessage("Keycloak 未返回用户名", c)
+		return
+	}
 	realName := strings.TrimSpace(claims.ZhName)
 	if realName == "" {
 		realName = strings.TrimSpace(claims.DisplayName)
@@ -113,24 +132,10 @@ func OidcCallback(c *gin.Context) {
 	dbUser, err := models.GetUserByUsername(username)
 	if err != nil {
 		// 4.1 检查是否该员工此前曾通过钉钉直接登录过 (避免同一个人先登钉钉再登Keycloak产生两个号)
-		var candidateUser models.SystemUser
-		matched := false
+		// 只按已验证的邮箱匹配，不按姓名匹配
+		candidateUser := findUserByVerifiedEmail(claims.Email, claims.EmailVerified)
 
-		// ① 优先通过企业真实邮箱匹配已有账号
-		if claims.Email != "" && !strings.Contains(claims.Email, "@dingtalk.local") {
-			if models.Db.Where("email = ?", claims.Email).First(&candidateUser).Error == nil {
-				matched = true
-			}
-		}
-
-		// ② 其次：若本地存在同名且带有钉钉绑定的临时账号 (如 manager4123)，自动认领平滑升级为正式 Keycloak 域账号
-		if !matched && claims.Name != "" {
-			if models.Db.Where("real_name = ? AND (ding_talk_user_id IS NOT NULL AND ding_talk_user_id != '')", claims.Name).First(&candidateUser).Error == nil {
-				matched = true
-			}
-		}
-
-		if matched {
+		if candidateUser != nil {
 			// 将此前由钉钉创建的账号，无感平滑升级为正式域用户名 (如将 manager4123 更新为正式的 dawn)
 			updateData := map[string]interface{}{
 				"username": username,
@@ -141,25 +146,40 @@ func OidcCallback(c *gin.Context) {
 			if realName != "" {
 				updateData["real_name"] = realName
 			}
-			_ = models.Db.Model(&candidateUser).Updates(updateData)
-			dbUser, _ = models.GetUserByUsername(username)
-			fmt.Printf("[OIDC SSO] 已成功将已有钉钉绑定账号平滑认领升级为正式 Keycloak 域账号: old=%s, new=%s, name=%s\n", candidateUser.Username, username, candidateUser.RealName)
+			oldUsername := candidateUser.Username
+			if err := models.Db.Model(candidateUser).Updates(updateData).Error; err != nil {
+				common.ReqBadFailWithMessage(fmt.Sprintf("关联已有账号失败: %v", err), c)
+				return
+			}
+			if dbUser, err = models.GetUserByUsername(username); err != nil {
+				common.ReqBadFailWithMessage(fmt.Sprintf("关联已有账号失败: %v", err), c)
+				return
+			}
+			fmt.Printf("[OIDC SSO] 已成功将已有钉钉绑定账号平滑认领升级为正式 Keycloak 域账号: old=%s, new=%s, name=%s\n", oldUsername, username, candidateUser.RealName)
 		} else {
 			// 4.2 真正的新员工：自动创建本地账号
+			passwordHash, err := common.RandomPasswordHash()
+			if err != nil {
+				common.ReqBadFailWithMessage("自动创建本地用户失败", c)
+				return
+			}
 			newUser := &models.SystemUser{
 				Username: username,
 				RealName: realName,
 				Email:    claims.Email,
 				Enable:   1, // 正常启用
 				HomePath: "/dashboard/analysis",
-				Password: common.BcryptHash(common.INITPWD),
+				Password: passwordHash,
 			}
 			// 插入数据库
 			if err := newUser.CreateOne(); err != nil {
 				common.ReqBadFailWithMessage(fmt.Sprintf("自动创建本地用户失败: %v", err), c)
 				return
 			}
-			dbUser, _ = models.GetUserByUsername(username)
+			if dbUser, err = models.GetUserByUsername(username); err != nil {
+				common.ReqBadFailWithMessage(fmt.Sprintf("自动创建本地用户失败: %v", err), c)
+				return
+			}
 
 			// 记录 SSO 首次自动开户审计日志
 			middleware.RecordAuditLogManual(
@@ -200,26 +220,17 @@ func OidcCallback(c *gin.Context) {
 		}
 	}
 
-	// 5.3 若 Keycloak 未匹配到任何角色，且本地用户尚未分配任何角色（新用户），自动赋予默认“普通用户”组 (role_value: "user")
-	if len(rolesToAssign) == 0 && len(dbUser.Roles) == 0 {
-		defaultRoleValue := "user" // 默认给 role_value: "user" (普通用户)
-		if defaultRole, err := models.GetRoleByRoleValue(defaultRoleValue); err == nil {
-			rolesToAssign = append(rolesToAssign, defaultRole)
-		} else {
-			// 若找不到 "user" 角色，兜底使用系统第一条角色
-			if allRoles, err := models.GetRoleAll(); err == nil && len(allRoles) > 0 {
-				rolesToAssign = append(rolesToAssign, allRoles[0])
-			}
-		}
-	}
-
-	// 只有当成功从 Keycloak 匹配到新角色或为新用户初始化默认角色时，才同步更新数据库中的角色映射
+	// 5.3 匹配到 Keycloak 角色则同步；没有匹配到且本地也没有角色时，赋予默认普通用户角色
 	if len(rolesToAssign) > 0 {
-		_ = dbUser.UpdateOne(rolesToAssign)
-		// 重新拉取最新的 dbUser (包含关联的 Roles 数据)
-		if updatedUser, err := models.GetUserByUsername(username); err == nil {
-			dbUser = updatedUser
-		}
+		dbUser, err = assignRoles(dbUser, rolesToAssign)
+	} else if len(dbUser.Roles) == 0 {
+		dbUser, err = assignDefaultRole(dbUser)
+	}
+	if err != nil {
+		sc.Logger.Error("OIDC 登录分配角色失败", zap.String("username", username), zap.Error(err))
+		models.RecordLoginLog(c, username, realName, "OIDC单点", 0, "分配角色失败")
+		common.ReqBadFailWithMessage(noRoleMsg, c)
+		return
 	}
 
 	// 6. 记录 SSO 单点登录成功审计日志

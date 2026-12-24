@@ -2,8 +2,10 @@ package models
 
 import (
 	"bigdevops/src/common"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -49,20 +51,29 @@ type UserCreateRequest struct {
 	RolesFront []string `json:"rolesFront"`
 }
 
-func CheckUserPassword(ru *UserLoginRequest) (*SystemUser, error) {
+// GetLoginUser 按用户名查找要登录的账号，账号不存在时返回 nil, nil
+func GetLoginUser(username string) (*SystemUser, error) {
 	var dbUser SystemUser
-	err := Db.Where("username = ? ", ru.Username).Preload("Roles").First(&dbUser).Error
+	err := Db.Where("username = ? ", username).Preload("Roles").First(&dbUser).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("用户名不存在")
-		}
-		return nil, fmt.Errorf("数据库错误%v", err)
+		return nil, fmt.Errorf("数据库错误: %w", err)
 	}
-	ok := common.BcryptCheck(ru.Password, dbUser.Password)
-	if ok {
-		return &dbUser, nil
+	return &dbUser, nil
+}
+
+// 账号不存在时用来比对的哈希，让响应时间与账号存在时一致
+var dummyPasswordHash = sync.OnceValue(func() string { return common.BcryptHash("dummy") })
+
+// CheckLoginPassword 校验密码，user 为 nil 时同样耗时并返回 false
+func CheckLoginPassword(user *SystemUser, password string) bool {
+	if user == nil || user.Password == "" {
+		common.BcryptCheck(password, dummyPasswordHash())
+		return false
 	}
-	return nil, fmt.Errorf("密码错误")
+	return common.BcryptCheck(password, user.Password)
 }
 
 func GetUserByUsername(userName string) (*SystemUser, error) {
