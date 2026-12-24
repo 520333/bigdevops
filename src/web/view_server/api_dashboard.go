@@ -5,382 +5,332 @@ import (
 	"bigdevops/src/config"
 	"bigdevops/src/models"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
-// DashboardCardItem 顶部指标卡片
-type DashboardCardItem struct {
-	Title       string      `json:"title"`
-	Icon        string      `json:"icon"`
-	Value       interface{} `json:"value"`
-	Color       string      `json:"color"`
-	FooterText  string      `json:"footerText"`
-	FooterValue string      `json:"footerValue"`
-	Suffix      string      `json:"suffix"`
-	Route       string      `json:"route"`
-	FooterRoute string      `json:"footerRoute,omitempty"`
-}
+const (
+	dashboardListLimit   = 5
+	dashboardRecentLimit = 8
+	dashboardDrillLimit  = 200
+)
 
-// DashboardTrendChart 7天构建趋势折线图
-type DashboardTrendChart struct {
-	Dates         []string `json:"dates"`
-	BuildCounts   []int64  `json:"buildCounts"`
-	SuccessCounts []int64  `json:"successCounts"`
-}
-
-// DashboardPieItem 环境/资产分布项
-type DashboardPieItem struct {
-	Name  string `json:"name"`
-	Value int64  `json:"value"`
-}
-
-// DashboardTaskItem 工单待办/申请项
+// DashboardTaskItem 工单
 type DashboardTaskItem struct {
-	ID         uint   `json:"id"`
-	Title      string `json:"title"`
-	Desc       string `json:"desc"`
-	Status     string `json:"status"`
-	CreateTime string `json:"createTime"`
-	Creator    string `json:"creator"`
-	Route      string `json:"route"`
+	ID          uint      `json:"id"`
+	Title       string    `json:"title"`
+	Status      string    `json:"status"`
+	Creator     string    `json:"creator"`
+	CurrentNode string    `json:"currentNode"`
+	CreateTime  time.Time `json:"createTime"`
 }
 
-// DashboardActivityItem 最近发布动态项
-type DashboardActivityItem struct {
-	Title   string `json:"title"`
-	Time    string `json:"time"`
-	Icon    string `json:"icon"`
-	Color   string `json:"color"`
-	Status  string `json:"status"`
-	JobName string `json:"jobName"`
+// DashboardOrders 工单列表（只含最近几条）和总数
+type DashboardOrders struct {
+	Total int64               `json:"total"`
+	Items []DashboardTaskItem `json:"items"`
 }
 
-// DashboardQuickAction 研发高频快捷动作
-type DashboardQuickAction struct {
-	Title string `json:"title"`
-	Icon  string `json:"icon"`
-	Color string `json:"color"`
-	Route string `json:"route"`
-	Desc  string `json:"desc"`
+// DashboardTrendDay 某一天的构建数，other 为已中止、不稳定等
+type DashboardTrendDay struct {
+	Date    string `json:"date"`
+	Success int    `json:"success"`
+	Failure int    `json:"failure"`
+	Other   int    `json:"other"`
 }
 
-// DashboardOverviewResp 工作台全量聚合响应
+// DashboardBuildItem 一次构建，或某个服务的最近一次构建
+type DashboardBuildItem struct {
+	JobID       uint       `json:"jobId"`
+	InstanceID  uint       `json:"instanceId"`
+	Name        string     `json:"name"`
+	ProjectName string     `json:"projectName"`
+	DeployEnv   string     `json:"deployEnv"`
+	BuildNumber int64      `json:"buildNumber"`
+	Result      string     `json:"result"`
+	StartTime   *time.Time `json:"startTime"`
+	Duration    int64      `json:"duration"`
+}
+
+// DashboardAdminStats 仅管理员可见的全局数字
+type DashboardAdminStats struct {
+	EcsTotal       int64 `json:"ecsTotal"`
+	K8sTotal       int64 `json:"k8sTotal"`
+	AlertActive    int64 `json:"alertActive"`
+	AlertUnclaimed int64 `json:"alertUnclaimed"`
+}
+
+// DashboardOverviewResp 工作台总览
 type DashboardOverviewResp struct {
-	IsAdmin          bool                    `json:"isAdmin"`
-	Cards            []DashboardCardItem     `json:"cards"`
-	TrendChart       DashboardTrendChart     `json:"trendChart"`
-	EnvDistribution  []DashboardPieItem      `json:"envDistribution"`
-	MyPendingTasks   []DashboardTaskItem     `json:"myPendingTasks"`
-	MyAppliedOrders  []DashboardTaskItem     `json:"myAppliedOrders"`
-	RecentActivities []DashboardActivityItem `json:"recentActivities"`
-	QuickActions     []DashboardQuickAction  `json:"quickActions"`
+	IsAdmin       bool                 `json:"isAdmin"`
+	Admin         *DashboardAdminStats `json:"admin,omitempty"`
+	Approval      DashboardOrders      `json:"approval"`
+	Action        DashboardOrders      `json:"action"`
+	Mine          DashboardOrders      `json:"mine"`
+	MineActive    int64                `json:"mineActive"`
+	ServiceStatus map[string]int64     `json:"serviceStatus"`
+	Trend         []DashboardTrendDay  `json:"trend"`
+	RecentBuilds  []DashboardBuildItem `json:"recentBuilds"`
+	BuildSyncedAt int64                `json:"buildSyncedAt"`
 }
 
-// getDashboardOverviewData 工作台总览数据聚合接口
+// getDashboardOverviewData 工作台总览
+//
+// 默认返回总览，days=7|30 指定趋势天数。以下两种明细也走这个地址，已有角色不需要重新授权：
+//   - view=builds   构建记录，可用 date(2006-01-02) 和 result 过滤
+//   - view=services 当前状态为 result 的服务
 func getDashboardOverviewData(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 	userName := c.MustGet(common.GIN_CTX_JWT_USER_NAME).(string)
-
 	dbUser, err := models.GetUserByUsername(userName)
 	if err != nil || dbUser == nil {
 		common.ReqBadFailWithMessage("用户身份校验失败", c)
 		return
 	}
 
-	// 1. 识别当前登录人的角色（是否包含管理员/运维）
-	isAdmin := false
-	for _, r := range dbUser.Roles {
-		if r.RoleValue == "super" || r.RoleValue == "ops" || r.RoleValue == "k8s_admin" {
-			isAdmin = true
-			break
+	// 构建数据的可见范围和服务基线页面一致
+	jobs := func() *gorm.DB {
+		q, ok := models.FilterJobsByPermission(models.Db.Model(&models.JenkinsJob{}), dbUser, sc.SuperRoleName)
+		if !ok {
+			return models.Db.Model(&models.JenkinsJob{}).Where("1 = 0")
 		}
+		return q
 	}
 
-	resp := DashboardOverviewResp{
-		IsAdmin:          isAdmin,
-		Cards:            make([]DashboardCardItem, 0),
-		EnvDistribution:  make([]DashboardPieItem, 0),
-		MyPendingTasks:   make([]DashboardTaskItem, 0),
-		MyAppliedOrders:  make([]DashboardTaskItem, 0),
-		RecentActivities: make([]DashboardActivityItem, 0),
-		QuickActions:     make([]DashboardQuickAction, 0),
-	}
-
-	// 2. 统计与获取「待我审批」工单
-	currentFlowNodes := []string{
-		fmt.Sprintf("用户@%s", dbUser.Username),
-		dbUser.Username,
-	}
-	for _, role := range dbUser.Roles {
-		currentFlowNodes = append(currentFlowNodes, fmt.Sprintf("组@%s", role.RoleName))
-		currentFlowNodes = append(currentFlowNodes, role.RoleName)
-	}
-
-	pendingCount := models.GetWorkOrderInstanceByStatusAndCurrentCount(common.WORKORDER_INSTANCE_PENDINGAPPROVAL, currentFlowNodes)
-	pendingList, _ := models.GetWorkOrderInstanceByStatusAndCurrentFlowNodes(common.WORKORDER_INSTANCE_PENDINGAPPROVAL, currentFlowNodes, 5, 0)
-	for _, item := range pendingList {
-		item.FillFrontAllData()
-		resp.MyPendingTasks = append(resp.MyPendingTasks, DashboardTaskItem{
-			ID:         item.ID,
-			Title:      item.Title,
-			Desc:       fmt.Sprintf("申请人: %s | 当前节点: %s", item.CreateUserName, item.CurrentFlowNode),
-			Status:     item.Status,
-			CreateTime: item.CreatedAt.Format("2006-01-02 15:04"),
-			Creator:    item.CreateUserName,
-			Route:      "/workOrder/search?queryModel=Approval",
-		})
-	}
-
-	// 3. 统计与获取「我提交的」工单
-	var myOrderCount int64
-	models.Db.Model(&models.WorkOrderInstance{}).Where("user_id = ?", dbUser.ID).Count(&myOrderCount)
-
-	var myOrderList []*models.WorkOrderInstance
-	models.Db.Model(&models.WorkOrderInstance{}).Where("user_id = ?", dbUser.ID).Order("created_at desc").Limit(5).Find(&myOrderList)
-	for _, item := range myOrderList {
-		item.FillFrontAllData()
-		resp.MyAppliedOrders = append(resp.MyAppliedOrders, DashboardTaskItem{
-			ID:         item.ID,
-			Title:      item.Title,
-			Desc:       fmt.Sprintf("流程节点: %s | 期望完成: %s", item.CurrentFlowNode, formatTimeOrNone(item.DesireFinishTime)),
-			Status:     item.Status,
-			CreateTime: item.CreatedAt.Format("2006-01-02 15:04"),
-			Creator:    item.CreateUserName,
-			Route:      "/workOrder/search?queryModel=mine",
-		})
-	}
-
-	// 4. 组装快捷入口 (所有用户均提供高频常用动作)
-	resp.QuickActions = []DashboardQuickAction{
-		{Title: "申请发布工单", Icon: "ant-design:file-add-outlined", Color: "#1890ff", Route: "/workOrder/ticket", Desc: "快速提交发布与环境变更审批"},
-		{Title: "服务基线构建", Icon: "ant-design:rocket-outlined", Color: "#52c41a", Route: "/cicd/baseline", Desc: "执行持续集成与部署流水线"},
-		{Title: "实时日志终端", Icon: "ant-design:code-outlined", Color: "#722ed1", Route: "/cicd/baseline", Desc: "查看应用、容器及网关实时输出"},
-		{Title: "K8s容器应用", Icon: "carbon:kubernetes", Color: "#13c2c2", Route: "/k8s/pod", Desc: "观察集群容器副本与状态"},
-	}
-
-	// 5. 根据角色区分顶部卡片与扩展数据
-	if isAdmin {
-		// =================== 管理员 / 运维视角 (全局宏观资产与大盘) ===================
-		var totalEcsCount, totalK8sCount, firingAlertCount, totalJobCount int64
-		models.Db.Model(&models.ResourceEcs{}).Count(&totalEcsCount)
-		models.Db.Model(&models.K8sCluster{}).Count(&totalK8sCount)
-		models.Db.Model(&models.MonitorAlertManagerEvent{}).Where("status = ?", "firing").Count(&firingAlertCount)
-		models.Db.Model(&models.JenkinsJob{}).Count(&totalJobCount)
-
-		// 今日新增工单
-		todayZero := time.Now().Truncate(24 * time.Hour)
-		var todayNewOrders int64
-		models.Db.Model(&models.WorkOrderInstance{}).Where("created_at >= ?", todayZero).Count(&todayNewOrders)
-
-		resp.Cards = []DashboardCardItem{
-			{
-				Title:       "待办审批工单",
-				Icon:        "ant-design:file-done-outlined",
-				Value:       pendingCount,
-				Color:       "#faad14",
-				FooterText:  "今日全平台新增",
-				FooterValue: fmt.Sprintf("+%d", todayNewOrders),
-				Route:       "/workOrder/search?queryModel=Approval",
-			},
-			{
-				Title:       "纳管主机与集群",
-				Icon:        "ant-design:cloud-server-outlined",
-				Value:       totalEcsCount,
-				Color:       "#1890ff",
-				FooterText:  "K8s 集群数",
-				FooterValue: fmt.Sprintf("%d 个", totalK8sCount),
-				Route:       "/serviceTree/streeAsync",
-				FooterRoute: "/k8s/cluster",
-			},
-			{
-				Title:       "服务基线作业",
-				Icon:        "ant-design:appstore-outlined",
-				Value:       totalJobCount,
-				Color:       "#52c41a",
-				FooterText:  "纳管流水线总数",
-				FooterValue: fmt.Sprintf("%d 门", totalJobCount),
-				Route:       "/cicd/baseline",
-			},
-			{
-				Title:       "活跃未恢复告警",
-				Icon:        "ant-design:alert-outlined",
-				Value:       firingAlertCount,
-				Color:       "#ff4d4f",
-				FooterText:  "需运维及时跟进",
-				FooterValue: "高优阻断",
-				Route:       "/monitor/alert_event?status=firing",
-			},
-		}
-
-		// 环境分布统计 (从 JenkinsJob 汇总)
-		type envCountResult struct {
-			DeployEnv string
-			Count     int64
-		}
-		var envResults []envCountResult
-		models.Db.Model(&models.JenkinsJob{}).Select("deploy_env, count(*) as count").Group("deploy_env").Scan(&envResults)
-		for _, er := range envResults {
-			envName := er.DeployEnv
-			if envName == "" {
-				envName = "default"
-			}
-			resp.EnvDistribution = append(resp.EnvDistribution, DashboardPieItem{
-				Name:  envName,
-				Value: er.Count,
-			})
-		}
-		if len(resp.EnvDistribution) == 0 {
-			resp.EnvDistribution = []DashboardPieItem{
-				{Name: "测试环境(test)", Value: 12},
-				{Name: "开发环境(dev)", Value: 8},
-				{Name: "生产环境(prod)", Value: 6},
+	var resp interface{}
+	switch c.Query("view") {
+	case "builds":
+		var day time.Time
+		if s := c.Query("date"); s != "" {
+			if day, err = time.ParseInLocation(time.DateOnly, s, time.Local); err != nil {
+				common.ReqBadFailWithMessage("日期格式不正确", c)
+				return
 			}
 		}
-
-	} else {
-		// =================== 普通研发人员视角 (Me-Centric 以我为主) ===================
-		// 基于当前用户所属角色的数据权限，精确计算其有权访问与构建的服务基线条数
-		var myJobsCount int64
-		jobQuery := models.Db.Model(&models.JenkinsJob{})
-		filteredQuery, hasAccess := models.FilterJobsByPermission(jobQuery, dbUser, sc.SuperRoleName)
-		if hasAccess {
-			filteredQuery.Count(&myJobsCount)
-		} else {
-			myJobsCount = 0
+		resp, err = dashboardBuilds(jobs, day, c.Query("result"), dashboardDrillLimit)
+	case "services":
+		resp, err = dashboardServices(jobs, c.Query("result"))
+	default:
+		days, _ := strconv.Atoi(c.Query("days"))
+		if days != 30 {
+			days = 7
 		}
-
-		resp.Cards = []DashboardCardItem{
-			{
-				Title:       "待我审批工单",
-				Icon:        "ant-design:file-done-outlined",
-				Value:       pendingCount,
-				Color:       "#faad14",
-				FooterText:  "需您尽快处理",
-				FooterValue: "待流转",
-				Route:       "/workOrder/search?queryModel=Approval",
-			},
-			{
-				Title:       "我发起的工单",
-				Icon:        "ant-design:audit-outlined",
-				Value:       myOrderCount,
-				Color:       "#1890ff",
-				FooterText:  "已提交流程总数",
-				FooterValue: fmt.Sprintf("%d 笔", myOrderCount),
-				Route:       "/workOrder/search?queryModel=mine",
-			},
-			{
-				Title:       "我关联的服务",
-				Icon:        "ant-design:api-outlined",
-				Value:       myJobsCount,
-				Color:       "#52c41a",
-				FooterText:  "拥有构建部署权限",
-				FooterValue: fmt.Sprintf("%d 个", myJobsCount),
-				Route:       "/cicd/baseline",
-			},
-			{
-				Title:       "今日发版成功率",
-				Icon:        "ant-design:safety-certificate-outlined",
-				Value:       100,
-				Suffix:      "%",
-				Color:       "#13c2c2",
-				FooterText:  "健康度评价",
-				FooterValue: "良好",
-				Route:       "/cicd/baseline",
-			},
-		}
+		resp, err = dashboardOverview(dbUser, sc.SuperRoleName, jobs, days)
 	}
-
-	// 6. 最近发布动态 (普通用户仅展示其有权限的项目动态；管理员展示全平台动态)
-	var recentJobs []*models.JenkinsJob
-	recentJobQuery := models.Db.Model(&models.JenkinsJob{})
-	if !isAdmin {
-		var hasAccess bool
-		recentJobQuery, hasAccess = models.FilterJobsByPermission(recentJobQuery, dbUser, sc.SuperRoleName)
-		if !hasAccess {
-			recentJobQuery = nil
-		}
+	if err != nil {
+		sc.Logger.Error("工作台数据查询失败", zap.String("user", userName), zap.Error(err))
+		common.ReqBadFailWithMessage("工作台数据查询失败，请稍后重试", c)
+		return
 	}
-	if recentJobQuery != nil {
-		recentJobQuery.Order("last_build_time desc, updated_at desc").Limit(5).Find(&recentJobs)
-	}
-	for _, j := range recentJobs {
-		statusText := "已就绪"
-		iconColor := "#1890ff"
-		icon := "ant-design:cloud-upload-outlined"
-		if j.Status == "SUCCESS" {
-			statusText = "成功"
-			iconColor = "#52c41a"
-		} else if j.Status == "FAILURE" {
-			statusText = "失败"
-			iconColor = "#ff4d4f"
-			icon = "ant-design:close-circle-outlined"
-		} else if j.Status == "BUILDING" {
-			statusText = "构建中"
-			iconColor = "#faad14"
-			icon = "ant-design:sync-outlined"
-		}
-
-		timeStr := "近期"
-		if j.LastBuildTime != nil {
-			timeStr = formatTimeAgo(*j.LastBuildTime)
-		} else if !j.UpdatedAt.IsZero() {
-			timeStr = formatTimeAgo(j.UpdatedAt)
-		}
-
-		resp.RecentActivities = append(resp.RecentActivities, DashboardActivityItem{
-			Title:   fmt.Sprintf("%s (%s/%s)", j.Name, j.ProjectName, j.DeployEnv),
-			Time:    timeStr,
-			Icon:    icon,
-			Color:   iconColor,
-			Status:  statusText,
-			JobName: j.Name,
-		})
-	}
-
-	// 7. 近 7 天流水线趋势图
-	dates := make([]string, 7)
-	buildCounts := make([]int64, 7)
-	successCounts := make([]int64, 7)
-	now := time.Now()
-	for i := 6; i >= 0; i-- {
-		t := now.AddDate(0, 0, -i)
-		dates[6-i] = t.Format("01-02")
-		// 基础保底曲线统计 (从本地当天创建/更新任务或模拟基准)
-		baseCount := int64(3 + (i*7)%9)
-		if isAdmin {
-			baseCount = int64(15 + (i*13)%20)
-		}
-		buildCounts[6-i] = baseCount
-		successCounts[6-i] = int64(float64(baseCount) * 0.95)
-	}
-	resp.TrendChart = DashboardTrendChart{
-		Dates:         dates,
-		BuildCounts:   buildCounts,
-		SuccessCounts: successCounts,
-	}
-
-	sc.Logger.Debug("工作台数据聚合完成", zap.String("user", userName), zap.Bool("isAdmin", isAdmin))
 	common.OkWithDetailed(resp, "获取成功", c)
 }
 
-func formatTimeOrNone(t *time.Time) string {
-	if t == nil || t.IsZero() {
-		return "无"
+func dashboardOverview(user *models.SystemUser, superRole string, jobs func() *gorm.DB, days int) (*DashboardOverviewResp, error) {
+	resp := &DashboardOverviewResp{
+		IsAdmin:       models.IsUserSuperRole(user, superRole),
+		BuildSyncedAt: models.GetJenkinsBuildSyncedAt(),
 	}
-	return t.Format("01-02 15:04")
+	flowNodes := []string{fmt.Sprintf("用户@%s", user.Username), user.Username}
+	for _, r := range user.Roles {
+		if r.RoleValue == "ops" || r.RoleValue == "k8s_admin" {
+			resp.IsAdmin = true
+		}
+		flowNodes = append(flowNodes, fmt.Sprintf("组@%s", r.RoleName), r.RoleName)
+	}
+
+	orders := func() *gorm.DB { return models.Db.Model(&models.WorkOrderInstance{}) }
+	inProgress := []string{common.WORKORDER_INSTANCE_PENDINGAPPROVAL, common.WORKORDER_INSTANCE_PENDING_ACTION}
+	var err error
+	if resp.Approval, err = dashboardOrders(func() *gorm.DB {
+		return orders().Where("status = ? AND current_flow_node IN ?", common.WORKORDER_INSTANCE_PENDINGAPPROVAL, flowNodes)
+	}); err != nil {
+		return nil, err
+	}
+	if resp.Action, err = dashboardOrders(func() *gorm.DB {
+		return orders().Where("status = ? AND current_flow_node IN ?", common.WORKORDER_INSTANCE_PENDING_ACTION, flowNodes)
+	}); err != nil {
+		return nil, err
+	}
+	if resp.Mine, err = dashboardOrders(func() *gorm.DB { return orders().Where("user_id = ?", user.ID) }); err != nil {
+		return nil, err
+	}
+	if err = orders().Where("user_id = ? AND status IN ?", user.ID, inProgress).Count(&resp.MineActive).Error; err != nil {
+		return nil, err
+	}
+
+	if resp.IsAdmin {
+		if resp.Admin, err = dashboardAdminStats(); err != nil {
+			return nil, err
+		}
+	}
+	if resp.ServiceStatus, err = dashboardServiceStatus(jobs); err != nil {
+		return nil, err
+	}
+	if resp.Trend, err = dashboardTrend(jobs, days, time.Now()); err != nil {
+		return nil, err
+	}
+	resp.RecentBuilds, err = dashboardBuilds(jobs, time.Time{}, "", dashboardRecentLimit)
+	return resp, err
 }
 
-func formatTimeAgo(t time.Time) string {
-	diff := time.Since(t)
-	if diff < time.Minute {
-		return "刚刚"
-	} else if diff < time.Hour {
-		return fmt.Sprintf("%d分钟前", int(diff.Minutes()))
-	} else if diff < 24*time.Hour {
-		return fmt.Sprintf("%d小时前", int(diff.Hours()))
+func dashboardOrders(query func() *gorm.DB) (DashboardOrders, error) {
+	res := DashboardOrders{Items: make([]DashboardTaskItem, 0)}
+	if err := query().Count(&res.Total).Error; err != nil {
+		return res, err
 	}
-	return t.Format("01-02 15:04")
+	var list []*models.WorkOrderInstance
+	if err := query().Order("id DESC").Limit(dashboardListLimit).Find(&list).Error; err != nil {
+		return res, err
+	}
+	for _, o := range list {
+		item := DashboardTaskItem{ID: o.ID, Title: o.Title, Status: o.Status, CurrentNode: o.CurrentFlowNode, CreateTime: o.CreatedAt}
+		if u, _ := models.GetUserById(int(o.UserID)); u != nil {
+			item.Creator = u.RealName
+			if item.Creator == "" {
+				item.Creator = u.Username
+			}
+		}
+		res.Items = append(res.Items, item)
+	}
+	return res, nil
+}
+
+func dashboardAdminStats() (*DashboardAdminStats, error) {
+	s := &DashboardAdminStats{}
+	alerts := func(statuses []string) *gorm.DB {
+		return models.Db.Model(&models.MonitorAlertManagerEvent{}).Where("status IN ?", statuses)
+	}
+	for _, item := range []struct {
+		query *gorm.DB
+		count *int64
+	}{
+		{models.Db.Model(&models.ResourceEcs{}), &s.EcsTotal},
+		{models.Db.Model(&models.K8sCluster{}), &s.K8sTotal},
+		{alerts(models.AlertActiveStatuses), &s.AlertActive},
+		{alerts([]string{common.MONITOR_ALERT_STATUS_FIRING, common.MONITOR_ALERT_STATUS_UPGRADED}), &s.AlertUnclaimed},
+	} {
+		if err := item.query.Count(item.count).Error; err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func dashboardServiceStatus(jobs func() *gorm.DB) (map[string]int64, error) {
+	var rows []struct {
+		Status string
+		Total  int64
+	}
+	if err := jobs().Select("status, COUNT(*) AS total").Group("status").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	res := make(map[string]int64)
+	for _, r := range rows {
+		if r.Status == "" {
+			r.Status = "NOT_BUILT"
+		}
+		res[r.Status] += r.Total
+	}
+	return res, nil
+}
+
+func dashboardTrend(jobs func() *gorm.DB, days int, now time.Time) ([]DashboardTrendDay, error) {
+	first := time.Date(now.Year(), now.Month(), now.Day()-days+1, 0, 0, 0, 0, now.Location())
+	trend := make([]DashboardTrendDay, days)
+	index := make(map[string]int, days)
+	for i := range trend {
+		trend[i].Date = first.AddDate(0, 0, i).Format(time.DateOnly)
+		index[trend[i].Date] = i
+	}
+
+	var records []models.JenkinsBuildRecord
+	if err := models.Db.Select("start_time", "result").
+		Where("start_time >= ? AND result <> ?", first, models.JenkinsStatusBuilding).
+		Where("job_id IN (?)", jobs().Select("id")).Find(&records).Error; err != nil {
+		return nil, err
+	}
+	// 按服务器时区分天，不依赖数据库的时区设置
+	for _, r := range records {
+		i, ok := index[r.StartTime.In(now.Location()).Format(time.DateOnly)]
+		if !ok {
+			continue
+		}
+		switch r.Result {
+		case "SUCCESS":
+			trend[i].Success++
+		case "FAILURE":
+			trend[i].Failure++
+		default:
+			trend[i].Other++
+		}
+	}
+	return trend, nil
+}
+
+func dashboardBuilds(jobs func() *gorm.DB, day time.Time, result string, limit int) ([]DashboardBuildItem, error) {
+	q := models.Db.Where("job_id IN (?)", jobs().Select("id"))
+	if !day.IsZero() {
+		q = q.Where("start_time >= ? AND start_time < ?", day, day.AddDate(0, 0, 1))
+	}
+	if result != "" {
+		q = q.Where("result = ?", result)
+	}
+	var records []models.JenkinsBuildRecord
+	if err := q.Order("start_time DESC").Limit(limit).Find(&records).Error; err != nil {
+		return nil, err
+	}
+
+	ids := make([]uint, 0, len(records))
+	for _, r := range records {
+		ids = append(ids, r.JobID)
+	}
+	var list []*models.JenkinsJob
+	if err := models.Db.Where("id IN ?", ids).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	byID := make(map[uint]*models.JenkinsJob, len(list))
+	for _, j := range list {
+		byID[j.ID] = j
+	}
+	items := make([]DashboardBuildItem, 0, len(records))
+	for _, r := range records {
+		j := byID[r.JobID]
+		if j == nil {
+			continue
+		}
+		item := newDashboardBuildItem(j)
+		start := r.StartTime
+		item.BuildNumber, item.Result, item.StartTime, item.Duration = r.BuildNumber, r.Result, &start, r.Duration
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func dashboardServices(jobs func() *gorm.DB, result string) ([]DashboardBuildItem, error) {
+	q := jobs()
+	if result == "NOT_BUILT" {
+		q = q.Where("status IN ? OR status IS NULL", []string{"", result})
+	} else if result != "" {
+		q = q.Where("status = ?", result)
+	}
+	var list []*models.JenkinsJob
+	if err := q.Order("last_build_time DESC").Limit(dashboardDrillLimit).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	items := make([]DashboardBuildItem, 0, len(list))
+	for _, j := range list {
+		items = append(items, newDashboardBuildItem(j))
+	}
+	return items, nil
+}
+
+func newDashboardBuildItem(j *models.JenkinsJob) DashboardBuildItem {
+	return DashboardBuildItem{
+		JobID: j.ID, InstanceID: j.InstanceID, Name: j.Name, ProjectName: j.ProjectName, DeployEnv: j.DeployEnv,
+		BuildNumber: j.Count, Result: j.Status, StartTime: j.LastBuildTime,
+	}
 }

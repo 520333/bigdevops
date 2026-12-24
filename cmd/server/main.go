@@ -219,6 +219,10 @@ func main() {
 				}
 				return err
 			})
+			group.Go(func() error {
+				logger.Info("计划任务-jenkins构建记录同步-启动")
+				return cm.SyncJenkinsBuildManager(ctxAll, jc)
+			})
 		} else {
 			logger.Info("计划任务-jenkins模块-关闭")
 		}

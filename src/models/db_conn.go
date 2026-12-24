@@ -139,6 +139,7 @@ func MigrateTable() error {
 		// cicd
 		&JenkinsInstance{},
 		&JenkinsJob{},
+		&JenkinsBuildRecord{},
 		&JenkinsPipelineConfig{},
 		&JenkinsStage{},
 		&JenkinsEnvVar{},

@@ -2,6 +2,7 @@ package models
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"strings"
 )
 
@@ -13,8 +14,18 @@ func (m StringArray) Value() (driver.Value, error) {
 }
 
 func (a *StringArray) Scan(value interface{}) error {
-	s := value.([]uint8)
-	ss := strings.Split(string(s), "|")
-	*a = StringArray(ss)
+	var s string
+	switch v := value.(type) {
+	case nil:
+		*a = nil
+		return nil
+	case []byte:
+		s = string(v)
+	case string:
+		s = v
+	default:
+		return fmt.Errorf("StringArray 不支持的数据类型 %T", value)
+	}
+	*a = strings.Split(s, "|")
 	return nil
 }

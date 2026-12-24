@@ -52,7 +52,7 @@ func getMonitorAlertManagerEventList(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 	currentPage, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
-	searchTitle := c.DefaultQuery("name", "")
+	searchTitle := c.DefaultQuery("alertName", c.Query("name"))
 
 	offset := 0
 	limit := pageSize
@@ -60,7 +60,7 @@ func getMonitorAlertManagerEventList(c *gin.Context) {
 		offset = (currentPage - 1) * limit
 	}
 
-	pagedObjs, total, err := models.GetMonitorAlertManagerEventPage(searchTitle, limit, offset)
+	pagedObjs, total, err := models.GetMonitorAlertManagerEventPage(searchTitle, c.Query("status"), limit, offset)
 	if err != nil {
 		sc.Logger.Error("查询告警事件列表执行错误", zap.Error(err))
 		common.ReqBadFailWithMessage(fmt.Sprintf("查询告警事件列表错误：%v", err.Error()), c)

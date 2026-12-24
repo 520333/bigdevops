@@ -127,10 +127,23 @@ func GetMonitorAlertManagerEventAll() (obj []*MonitorAlertManagerEvent, err erro
 	return
 }
 
-func GetMonitorAlertManagerEventPage(name string, limit, offset int) (objs []*MonitorAlertManagerEvent, total int64, err error) {
+// AlertActiveStatuses 还需要处理的告警：告警中、已升级、已认领。已屏蔽的不算
+var AlertActiveStatuses = []string{
+	common.MONITOR_ALERT_STATUS_FIRING,
+	common.MONITOR_ALERT_STATUS_UPGRADED,
+	common.MONITOR_ALERT_STATUS_RENLING,
+}
+
+// GetMonitorAlertManagerEventPage 分页查询告警事件，status 为 active 时查询所有还需要处理的告警
+func GetMonitorAlertManagerEventPage(name, status string, limit, offset int) (objs []*MonitorAlertManagerEvent, total int64, err error) {
 	tx := Db.Model(&MonitorAlertManagerEvent{})
 	if name != "" {
 		tx = tx.Where("alert_name LIKE ?", "%"+name+"%")
+	}
+	if status == "active" {
+		tx = tx.Where("status IN ?", AlertActiveStatuses)
+	} else if status != "" {
+		tx = tx.Where("status = ?", status)
 	}
 	err = tx.Count(&total).Error
 	if err != nil {
