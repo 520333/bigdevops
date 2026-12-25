@@ -221,7 +221,7 @@ func maskSensitiveFields(obj interface{}) {
 	case map[string]interface{}:
 		for k, v := range val {
 			kLower := strings.ToLower(k)
-			if sensitiveKeys[kLower] || strings.Contains(kLower, "password") {
+			if sensitiveKeys[kLower] || strings.Contains(kLower, "password") || strings.Contains(kLower, "passwd") || strings.Contains(kLower, "密码") {
 				val[k] = "******"
 			} else {
 				maskSensitiveFields(v)

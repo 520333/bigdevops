@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/bndr/gojenkins"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 var (
@@ -28,103 +30,6 @@ var (
 	ansiConcealRegex       = regexp.MustCompile(`\x1b\[8m[^\x1b]*\x1b\[0m|\x1b\[8m[^\x1b]*|\x1b\[8m|\x1b\[0m\x1b\[8m`)
 	unhandledAnsiRegex     = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b[()][A-B0-2]|\x1b[=><]|\x1b`)
 )
-
-// getJenkinsJobHelper 自动识别并拆解带有文件夹的层级结构以精确定位 Jenkins Job，杜绝返回 HTML 404 导致的 JSON '<' 解析报错
-func getJenkinsJobHelper(ctx context.Context, client *gojenkins.Jenkins, jobName string, folder ...string) (*gojenkins.Job, error) {
-	jobName = strings.Trim(strings.TrimSpace(jobName), "/")
-	parent := ""
-	for _, f := range folder {
-		if strings.TrimSpace(f) != "" {
-			parent = strings.Trim(strings.TrimSpace(f), "/")
-			break
-		}
-	}
-
-	// 如果 parent 为空且 jobName 不含斜杠，尝试查库补充获取其 ProjectName / Folder
-	if parent == "" && !strings.Contains(jobName, "/") {
-		var dbJob models.JenkinsJob
-		if err := models.Db.Where("name = ?", jobName).First(&dbJob).Error; err == nil && dbJob.ProjectName != "" {
-			parent = dbJob.ProjectName
-		}
-	}
-
-	fullPath := jobName
-	if parent != "" && !strings.HasPrefix(jobName, parent+"/") {
-		fullPath = parent + "/" + jobName
-	}
-
-	var job *gojenkins.Job
-	var err error
-	var realName string
-	var parentIDs []string
-	if !strings.Contains(fullPath, "/") {
-		realName = fullPath
-		job, err = client.GetJob(ctx, fullPath)
-	} else {
-		parts := strings.Split(fullPath, "/")
-		realName = parts[len(parts)-1]
-		parentIDs = parts[:len(parts)-1]
-		job, err = client.GetJob(ctx, realName, parentIDs...)
-	}
-
-	// 如果获取到的对象是一个 Folder (例如父文件夹名称与Job同名，或者根目录下存在同名文件夹)，尝试获取该Folder内部的同名Job
-	if job != nil && isJenkinsFolder(job.Raw.Class) {
-		if innerJob, innerErr := client.GetJob(ctx, realName, append(parentIDs, realName)...); innerErr == nil && innerJob != nil {
-			job = innerJob
-			err = nil
-		}
-	}
-
-	if (err != nil || job == nil || (job != nil && isJenkinsFolder(job.Raw.Class))) && !strings.Contains(jobName, "/") {
-		topJobs, tErr := client.GetAllJobs(ctx)
-		if tErr == nil {
-			allJobs := getAllJobsRecursive(ctx, topJobs, "")
-			for _, j := range allJobs {
-				if isJenkinsFolder(j.Raw.Class) {
-					continue
-				}
-				parts := strings.Split(j.Raw.Name, "/")
-				shortName := parts[len(parts)-1]
-				if shortName == jobName || j.Raw.Name == jobName {
-					return j, nil
-				}
-			}
-		}
-	}
-
-	return job, err
-}
-
-// deleteJenkinsJobHelper 自动理顺含文件夹路径的 Job，完美向Jenkins云间同步发起移除，不再踩坑 404 HTML 返回
-func deleteJenkinsJobHelper(ctx context.Context, client *gojenkins.Jenkins, jobName string, folder ...string) error {
-	job, err := getJenkinsJobHelper(ctx, client, jobName, folder...)
-	if err == nil && job != nil {
-		_, errDel := job.Delete(ctx)
-		if errDel == nil || strings.Contains(errDel.Error(), "404") || strings.Contains(errDel.Error(), "invalid character") {
-			return nil
-		}
-		return errDel
-	}
-
-	jobName = strings.Trim(strings.TrimSpace(jobName), "/")
-	parent := ""
-	if len(folder) > 0 && strings.TrimSpace(folder[0]) != "" {
-		parent = strings.Trim(strings.TrimSpace(folder[0]), "/")
-	}
-	fullPath := jobName
-	if parent != "" && !strings.HasPrefix(jobName, parent+"/") {
-		fullPath = parent + "/" + jobName
-	}
-
-	_, err = client.DeleteJob(ctx, fullPath)
-	if err != nil && fullPath != jobName {
-		_, err = client.DeleteJob(ctx, jobName)
-	}
-	if err != nil && (strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "invalid character")) {
-		return nil
-	}
-	return err
-}
 
 func parseFolderAndJobName(folderInput, jobNameInput string) (string, string, string) {
 	folderInput = strings.Trim(strings.TrimSpace(folderInput), "/")
@@ -578,6 +483,13 @@ func createJenkinsJob(c *gin.Context) {
 		return
 	}
 
+	// 新建时没有 ID；同名基线已存在时会被覆盖，所以和修改用同样的检查
+	req.ID = 0
+	permFolder, permName, _ := parseFolderAndJobName(folder, jobName)
+	if !requireJenkinsJobUpdate(c, sc, req, permName, permFolder) {
+		return
+	}
+
 	createdJob, err := doCreateJenkinsJobCore(c.Request.Context(), sc, client, req)
 	if err != nil {
 		sc.Logger.Error("创建 Jenkins Job 失败", zap.Error(err))
@@ -641,27 +553,8 @@ func doCreateJenkinsJobCore(ctx context.Context, sc *config.ServerConfig, client
   <disabled>false</disabled>
 </flow-definition>`, propertiesXml, escapedScript)
 
-	var err error
-	var jenkinsURL string
-
-	if folder != "" {
-		folders := strings.Split(folder, "/")
-		for i := range folders {
-			subFolder := folders[i]
-			subParent := folders[:i]
-			if len(subParent) == 0 {
-				_, _ = client.CreateFolder(ctx, subFolder)
-			} else {
-				_, _ = client.CreateFolder(ctx, subFolder, subParent...)
-			}
-		}
-		_, err = client.CreateJobInFolder(ctx, xmlConfig, realJobName, folders...)
-		jenkinsURL = fmt.Sprintf("%s/job/%s/job/%s/", strings.TrimRight(client.Server, "/"), strings.ReplaceAll(folder, "/", "/job/"), realJobName)
-	} else {
-		_, err = client.CreateJob(ctx, xmlConfig, realJobName)
-		jenkinsURL = fmt.Sprintf("%s/job/%s/", strings.TrimRight(client.Server, "/"), realJobName)
-	}
-
+	jenkinsURL := jenkinsJobURL(client, fullJobName)
+	err := createJenkinsJobRemote(ctx, client, xmlConfig, realJobName, folder)
 	if err != nil {
 		sc.Logger.Error("调用远程 Jenkins 引擎创建作业过程报错", zap.Error(err))
 		return nil, fmt.Errorf("远端创建执行发生错误: %v", err)
@@ -813,7 +706,36 @@ func updateJenkinsJob(c *gin.Context) {
 		folder = req.ProjectName
 	}
 	folder, realJobName, fullJobName := parseFolderAndJobName(folder, jobName)
+	if realJobName == "" {
+		common.ReqBadFailWithMessage("服务名(jobName)为必填属性", c)
+		return
+	}
 	if !requireJenkinsJobUpdate(c, sc, req, realJobName, folder) {
+		return
+	}
+
+	fail := func(msg string, err error) {
+		sc.Logger.Error("修改服务基线失败", zap.String("job", fullJobName), zap.String("step", msg), zap.Error(err))
+		if err != nil {
+			msg = fmt.Sprintf("%s: %v", msg, err)
+		}
+		common.ReqBadFailWithMessage(msg, c)
+	}
+
+	// 以数据库里的记录为准找到原来的任务，改名或换目录时才不会新建出第二个
+	dbJob := &models.JenkinsJob{}
+	var err error
+	if req.ID > 0 {
+		err = models.Db.First(dbJob, req.ID).Error
+	} else {
+		dbJob, err = findJenkinsJobRecord(req.InstanceID, realJobName, folder)
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && dbJob.InstanceID != req.InstanceID) {
+		fail("没有找到这个服务基线，请刷新列表后重试", nil)
+		return
+	}
+	if err != nil {
+		fail("查询服务基线失败，请稍后重试", err)
 		return
 	}
 
@@ -824,7 +746,36 @@ func updateJenkinsJob(c *gin.Context) {
 			common.ReqBadFailWithMessage(fmt.Sprintf("⚠️ Jenkins 语法检疫拒绝: \n%s", errMsg), c)
 			return
 		}
+	}
 
+	ctx := c.Request.Context()
+	job, err := getJenkinsJobHelper(ctx, client, dbJob.Name, dbJob.ProjectName)
+	missing := errors.Is(err, errJenkinsJobNotFound)
+	if err != nil && !missing {
+		fail("查询 Jenkins 任务失败，请稍后重试", err)
+		return
+	}
+	if oldFullName := strings.Trim(dbJob.ProjectName+"/"+dbJob.Name, "/"); oldFullName != fullJobName {
+		if missing && script == "" {
+			fail("Jenkins 上没有找到原来的任务 "+oldFullName, nil)
+			return
+		}
+		if _, err := findJenkinsJobRecord(req.InstanceID, realJobName, folder); err == nil {
+			fail("服务 "+fullJobName+" 已经存在", nil)
+			return
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			fail("查询服务基线失败，请稍后重试", err)
+			return
+		}
+		if !missing {
+			if job, err = moveJenkinsJobAndRecord(ctx, client, dbJob, oldFullName, folder, realJobName); err != nil {
+				fail("改名失败", err)
+				return
+			}
+		}
+	}
+
+	if script != "" {
 		var buf bytes.Buffer
 		xml.EscapeText(&buf, []byte(script))
 		escapedScript := buf.String()
@@ -842,103 +793,54 @@ func updateJenkinsJob(c *gin.Context) {
   <disabled>false</disabled>
 </flow-definition>`, propertiesXml, escapedScript)
 
-		ctx := c.Request.Context()
-		job, err := getJenkinsJobHelper(ctx, client, fullJobName, folder)
-		if err == nil && job != nil {
-			targetXmlConfig := xmlConfig
-			oldConfig, getConfigErr := job.GetConfig(ctx)
-			if getConfigErr == nil && strings.TrimSpace(oldConfig) != "" {
-				targetXmlConfig = replaceJenkinsScriptInConfig(oldConfig, escapedScript, script)
-			}
-			if updateErr := job.UpdateConfig(ctx, targetXmlConfig); updateErr != nil {
-				sc.Logger.Error("向 Jenkins 写入新流水线配置失败", zap.Error(updateErr))
-				common.ReqBadFailWithMessage(fmt.Sprintf("向 Jenkins 写入新流水线失败: %v", updateErr), c)
+		if missing {
+			if err := createJenkinsJobRemote(ctx, client, xmlConfig, realJobName, folder); err != nil {
+				fail("Jenkins 上没有这个任务，重新创建失败", err)
 				return
 			}
 		} else {
-			if folder != "" {
-				folders := strings.Split(folder, "/")
-				for i := range folders {
-					subFolder := folders[i]
-					subParent := folders[:i]
-					if len(subParent) == 0 {
-						_, _ = client.CreateFolder(ctx, subFolder)
-					} else {
-						_, _ = client.CreateFolder(ctx, subFolder, subParent...)
-					}
-				}
-				_, _ = client.CreateJobInFolder(ctx, xmlConfig, realJobName, folders...)
-			} else {
-				_, _ = client.CreateJob(ctx, xmlConfig, realJobName)
+			// 读不到原配置时不能直接覆盖，否则会丢掉触发器等设置
+			oldConfig, err := job.GetConfig(ctx)
+			if err != nil || strings.TrimSpace(oldConfig) == "" {
+				fail("读取 Jenkins 任务配置失败，请稍后重试", err)
+				return
 			}
-		}
-	}
-
-	var dbJob models.JenkinsJob
-	var found bool
-	if req.ID > 0 {
-		if err := models.Db.Where("id = ?", req.ID).First(&dbJob).Error; err == nil {
-			found = true
-		}
-	}
-	if !found {
-		q := models.Db.Where("instance_id = ? AND name = ?", req.InstanceID, realJobName)
-		if folder != "" {
-			q = q.Where("project_name = ?", folder)
-		} else {
-			q = q.Where("project_name = '' OR project_name IS NULL")
-		}
-		if err := q.First(&dbJob).Error; err == nil {
-			found = true
+			if err := job.UpdateConfig(ctx, replaceJenkinsScriptInConfig(oldConfig, escapedScript, script)); err != nil {
+				fail("向 Jenkins 写入新流水线失败", err)
+				return
+			}
 		}
 	}
 
 	enableDelete := req.EnableDelete
 	if enableDelete != 1 && enableDelete != 2 {
-		if found && (dbJob.EnableDelete == 1 || dbJob.EnableDelete == 2) {
+		if dbJob.EnableDelete == 1 || dbJob.EnableDelete == 2 {
 			enableDelete = dbJob.EnableDelete
 		} else {
 			enableDelete = 2
 		}
 	}
 
-	if !found {
-		dbJob = models.JenkinsJob{
-			InstanceID:     req.InstanceID,
-			Name:           realJobName,
-			ProjectName:    folder,
-			DeployType:     req.DeployType,
-			DeployEnv:      req.DeployEnv,
-			GitRepo:        req.GitRepo,
-			GitBranch:      req.GitBranch,
-			Lang:           req.Lang,
-			LogPath:        req.LogPath,
-			CreateUserName: req.CreateUserName,
-			EnableDelete:   enableDelete,
-		}
-	} else {
-		dbJob.InstanceID = req.InstanceID
-		dbJob.DeployType = req.DeployType
-		dbJob.DeployEnv = req.DeployEnv
-		dbJob.Name = realJobName
-		dbJob.ProjectName = folder
-		dbJob.GitRepo = req.GitRepo
-		if req.GitBranch != "" {
-			dbJob.GitBranch = req.GitBranch
-		}
-		if req.Lang != "" {
-			dbJob.Lang = req.Lang
-		}
-		dbJob.LogPath = req.LogPath
-		if req.CreateUserName != "" {
-			dbJob.CreateUserName = req.CreateUserName
-		}
-		dbJob.EnableDelete = enableDelete
+	dbJob.DeployType = req.DeployType
+	dbJob.DeployEnv = req.DeployEnv
+	dbJob.Name = realJobName
+	dbJob.ProjectName = folder
+	dbJob.URL = jenkinsJobURL(client, fullJobName)
+	dbJob.GitRepo = req.GitRepo
+	if req.GitBranch != "" {
+		dbJob.GitBranch = req.GitBranch
 	}
+	if req.Lang != "" {
+		dbJob.Lang = req.Lang
+	}
+	dbJob.LogPath = req.LogPath
+	if req.CreateUserName != "" {
+		dbJob.CreateUserName = req.CreateUserName
+	}
+	dbJob.EnableDelete = enableDelete
 
-	if err := models.SaveOrUpdateJenkinsJob(&dbJob); err != nil {
-		sc.Logger.Error("执行同步变更基线字段失败", zap.Error(err))
-		common.ReqBadFailWithMessage(fmt.Sprintf("记录持久化更新失败: %v", err), c)
+	if err := models.SaveOrUpdateJenkinsJob(dbJob); err != nil {
+		fail("保存服务基线失败", err)
 		return
 	}
 
@@ -1045,14 +947,11 @@ func getJenkinsJobRemotePipeline(c *gin.Context) {
 	script := extractScriptFromXml(configXml)
 	gitRepo := extractGitRepoFromXml(configXml)
 
-	// 如果数据库中该 Job 的 git_repo 为空，顺便异步回填更新到本地数据库
+	// 如果数据库中该 Job 的 git_repo 为空，顺便回填
 	if gitRepo != "" && instanceId > 0 {
-		go func(instId uint, jName, repo string) {
-			_ = models.Db.Model(&models.JenkinsJob{}).
-				Where("instance_id = ? AND (name = ? OR name LIKE ?)", instId, jName, "%"+jName).
-				Where("git_repo IS NULL OR git_repo = ''").
-				Update("git_repo", repo).Error
-		}(instanceId, jobName, gitRepo)
+		if rec, err := findJenkinsJobRecord(instanceId, jobName, folder); err == nil && rec.GitRepo == "" {
+			_ = models.Db.Model(&models.JenkinsJob{}).Where("id = ?", rec.ID).Update("git_repo", gitRepo).Error
+		}
 	}
 
 	common.OkWithData(gin.H{
@@ -1078,13 +977,9 @@ func toggleJenkinsJobDeleteLock(c *gin.Context) {
 		return
 	}
 
-	fullName := req.JobName
 	folder := req.Folder
 	if folder == "" {
 		folder = req.ProjectName
-	}
-	if folder != "" && !strings.HasPrefix(req.JobName, folder+"/") && req.JobName != folder {
-		fullName = folder + "/" + req.JobName
 	}
 
 	if !requireJenkinsJob(c, req.InstanceID, req.JobName, folder, true) {
@@ -1107,10 +1002,10 @@ func toggleJenkinsJobDeleteLock(c *gin.Context) {
 		}
 	}
 
-	err := models.Db.Model(&models.JenkinsJob{}).
-		Where("instance_id = ? AND (name = ? OR name = ?)", req.InstanceID, req.JobName, fullName).
-		Update("enable_delete", targetVal).Error
-
+	rec, err := findJenkinsJobRecord(req.InstanceID, req.JobName, folder)
+	if err == nil {
+		err = models.Db.Model(&models.JenkinsJob{}).Where("id = ?", rec.ID).Update("enable_delete", targetVal).Error
+	}
 	if err != nil {
 		common.ReqBadFailWithMessage("变更专属安全锁状态失败！", c)
 		return
@@ -1140,25 +1035,28 @@ func deleteJenkinsJob(c *gin.Context) {
 		return
 	}
 
-	fullJobName := jobName
-	if folder != "" && !strings.HasPrefix(jobName, folder+"/") && jobName != folder {
-		fullJobName = folder + "/" + jobName
+	existing, err := findJenkinsJobRecord(instanceId, jobName, folder)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ReqBadFailWithMessage("没有找到这个服务基线，请刷新列表后重试", c)
+		return
 	}
-
-	var existing models.JenkinsJob
-	err := models.Db.Where("instance_id = ? AND (name = ? OR name = ?)", instanceId, jobName, fullJobName).First(&existing).Error
-	if err == nil && existing.EnableDelete != 1 {
+	if err != nil {
+		common.ReqBadFailWithMessage("查询服务基线失败，请稍后重试", c)
+		return
+	}
+	if existing.EnableDelete != 1 {
 		common.ReqBadFailWithMessage(fmt.Sprintf("安全风控触发：作业 '%s' 目前处于禁止删除状态！如需删除请在编辑配置中开启删除权限！", jobName), c)
 		return
 	}
 
-	err = deleteJenkinsJobHelper(c.Request.Context(), client, jobName, folder)
-	if err != nil {
-		common.ReqBadFailWithMessage(fmt.Sprintf("发起 Jenkins 云间真实删除工单未获正常回应: %v", err), c)
+	if err := deleteJenkinsJobHelper(c.Request.Context(), client, existing.Name, existing.ProjectName); err != nil {
+		common.ReqBadFailWithMessage(fmt.Sprintf("删除 Jenkins 任务失败: %v", err), c)
 		return
 	}
-
-	_ = models.Db.Where("instance_id = ? AND (name = ? OR name = ?)", instanceId, jobName, fullJobName).Delete(&models.JenkinsJob{}).Error
+	if err := models.Db.Where("id = ?", existing.ID).Delete(&models.JenkinsJob{}).Error; err != nil {
+		common.ReqBadFailWithMessage("Jenkins 任务已删除，但删除基线记录失败，请重试", c)
+		return
+	}
 	common.OkWithMessage(fmt.Sprintf("作业服务架构 '%s' 及其一切挂载目录记录已干净无残留消除！", jobName), c)
 }
 
@@ -1292,14 +1190,17 @@ try {
 	return "", fmt.Errorf("生成专属Token失败: %s", respContent)
 }
 
-// triggerJenkinsBuildWithCause 原生注入操作人的 UserIdCause 调度 Jenkins 构建，并安全透传所有参数
-func triggerJenkinsBuildWithCause(ctx context.Context, inst *models.JenkinsInstance, jobFullName string, operator string, params map[string]string) (int64, error) {
-	var paramStatements []string
-	for k, v := range params {
-		paramStatements = append(paramStatements, fmt.Sprintf(`paramValues.add(new StringParameterValue(%s, %s))`, groovyString(k), groovyString(v)))
-	}
+// errTriggerUnknown 请求发出后没收到结果，构建可能已经开始，不能再触发一次
+var errTriggerUnknown = errors.New("没有收到 Jenkins 的响应")
 
-	groovyScript := fmt.Sprintf(`
+// triggerBuildScript 按任务里的参数类型传值。全部当字符串传的话，密码会明文保存在构建记录里，
+// 开关参数的 "false" 在流水线里也会被当成 true。没有提交的参数使用默认值
+func triggerBuildScript(jobFullName, operator string, params map[string]string) string {
+	var inputs strings.Builder
+	for k, v := range params {
+		fmt.Fprintf(&inputs, "inputs.put(%s, %s)\n", groovyString(k), groovyString(v))
+	}
+	return fmt.Sprintf(`
 import hudson.model.*
 
 def job = jenkins.model.Jenkins.instance.getItemByFullName(%s)
@@ -1308,13 +1209,26 @@ if (job == null) {
     return
 }
 
-def cause = new Cause.UserIdCause(%s)
-def causeAction = new CauseAction(cause)
+def actions = [new CauseAction(new Cause.UserIdCause(%s))]
 
-def paramValues = []
+def inputs = new LinkedHashMap()
 %s
-
-def actions = [causeAction]
+def paramValues = []
+def definitions = job.getProperty(ParametersDefinitionProperty.class)?.parameterDefinitions ?: []
+for (d in definitions) {
+    if (!inputs.containsKey(d.name)) {
+        def value = d.getDefaultParameterValue()
+        if (value != null) paramValues.add(value)
+        continue
+    }
+    String value = inputs.remove(d.name)
+    if (d instanceof BooleanParameterDefinition || d.class.simpleName.contains("Password")) {
+        paramValues.add(d.createValue(value))
+    } else {
+        paramValues.add(new StringParameterValue(d.name, value))
+    }
+}
+inputs.each { k, v -> paramValues.add(new StringParameterValue(k, v)) }
 if (!paramValues.isEmpty()) {
     actions.add(new ParametersAction(paramValues))
 }
@@ -1325,11 +1239,16 @@ if (queueItem != null) {
 } else {
     println "ERROR:QUEUE_FAILED"
 }
-`, groovyString(jobFullName), groovyString(operator), strings.Join(paramStatements, "\n"))
+`, groovyString(jobFullName), groovyString(operator), inputs.String())
+}
+
+// triggerJenkinsBuildWithCause 原生注入操作人的 UserIdCause 调度 Jenkins 构建，并安全透传所有参数
+func triggerJenkinsBuildWithCause(ctx context.Context, inst *models.JenkinsInstance, jobFullName string, operator string, params map[string]string) (int64, error) {
+	groovyScript := triggerBuildScript(jobFullName, operator, params)
 
 	respContent, err := executeJenkinsGroovy(ctx, inst, groovyScript)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %v", errTriggerUnknown, err)
 	}
 
 	if strings.Contains(respContent, "QUEUE_OK:") {
@@ -1455,17 +1374,20 @@ func triggerJenkinsBuild(c *gin.Context) {
 		}
 	}
 
-	jobFullName := req.JobName
-	if req.Folder != "" && !strings.HasPrefix(req.JobName, req.Folder+"/") {
-		jobFullName = req.Folder + "/" + req.JobName
-	} else if req.ProjectName != "" && !strings.HasPrefix(req.JobName, req.ProjectName+"/") {
-		jobFullName = req.ProjectName + "/" + req.JobName
-	}
+	_, _, jobFullName := parseFolderAndJobName(folder, req.JobName)
 
 	var queueID int64
 	// 优先使用 UserIdCause 调度，确保 Jenkins 构建记录原生就是 Started by user <operator>
 	if operator != "" {
 		queueID, err = triggerJenkinsBuildWithCause(ctx, inst, jobFullName, operator, params)
+	}
+
+	if errors.Is(err, errTriggerUnknown) {
+		if logger != nil {
+			logger.Error("[Jenkins构建调度] 没有收到响应", zap.String("jobName", jobFullName), zap.Error(err))
+		}
+		common.ReqBadFailWithMessage("没有收到 Jenkins 的响应，构建可能已经开始，请先查看构建历史再决定是否重试", c)
+		return
 	}
 
 	// 若未指定 operator 或 Cause 调度失败，优雅回退到 client.InvokeSimple
@@ -1503,18 +1425,9 @@ func triggerJenkinsBuild(c *gin.Context) {
 		time.Sleep(300 * time.Millisecond)
 	}
 
-	targetJobName := req.JobName
-	if strings.Contains(targetJobName, "/") {
-		parts := strings.Split(targetJobName, "/")
-		targetJobName = parts[len(parts)-1]
+	if rec, err := findJenkinsJobRecord(req.InstanceID, req.JobName, folder); err == nil {
+		_ = models.Db.Model(&models.JenkinsJob{}).Where("id = ?", rec.ID).Updates(updates).Error
 	}
-	dbQuery := models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ?", req.InstanceID, targetJobName)
-	if req.Folder != "" {
-		dbQuery = dbQuery.Where("project_name = ?", req.Folder)
-	} else if req.ProjectName != "" {
-		dbQuery = dbQuery.Where("project_name = ?", req.ProjectName)
-	}
-	_ = dbQuery.Updates(updates).Error
 
 	common.OkWithData(gin.H{
 		"queueId":     queueID,
@@ -1589,12 +1502,9 @@ func getJenkinsBuildSafe(ctx context.Context, job *gojenkins.Job, buildNum int64
 
 // markJenkinsJobAborted 不同项目下可能有同名服务，要带上项目名
 func markJenkinsJobAborted(instanceID uint, jobName, folder string) {
-	jobFolder, shortName, _ := parseFolderAndJobName(folder, jobName)
-	q := models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ?", instanceID, shortName)
-	if jobFolder != "" {
-		q = q.Where("project_name = ?", jobFolder)
+	if rec, err := findJenkinsJobRecord(instanceID, jobName, folder); err == nil {
+		_ = models.Db.Model(&models.JenkinsJob{}).Where("id = ?", rec.ID).Update("status", "ABORTED").Error
 	}
-	_ = q.Update("status", "ABORTED").Error
 }
 
 func stopJenkinsBuild(c *gin.Context) {
@@ -1774,12 +1684,9 @@ func getJenkinsBuildLogs(c *gin.Context) {
 			updates["status"] = buildResult
 		}
 		// 只用最新一次构建更新状态，看旧日志时不能把当前状态改掉
-		jobFolder, shortName, _ := parseFolderAndJobName(folder, jobName)
-		q := models.Db.Model(&models.JenkinsJob{}).Where("instance_id = ? AND name = ? AND COALESCE(count, 0) <= ?", instanceId, shortName, curBuildNum)
-		if jobFolder != "" {
-			q = q.Where("project_name = ?", jobFolder)
+		if rec, err := findJenkinsJobRecord(instanceId, jobName, folder); err == nil {
+			_ = models.Db.Model(&models.JenkinsJob{}).Where("id = ? AND COALESCE(count, 0) <= ?", rec.ID, curBuildNum).Updates(updates).Error
 		}
-		_ = q.Updates(updates).Error
 	}
 
 	common.OkWithData(gin.H{
@@ -1888,7 +1795,7 @@ func getJenkinsJobStageView(c *gin.Context) {
 // JobParameterDefItem 动态 Jenkins 任务参数定义
 type JobParameterDefItem struct {
 	Name         string   `json:"name"`
-	Type         string   `json:"type"` // boolean, choice, string, branch
+	Type         string   `json:"type"` // boolean, choice, string, branch, password
 	DefaultValue string   `json:"defaultValue"`
 	Description  string   `json:"description"`
 	Choices      []string `json:"choices,omitempty"`
@@ -1939,6 +1846,8 @@ func parseJenkinsXmlParams(xmlContent string) []JobParameterDefItem {
 					curParam.Type = "choice"
 				} else if strings.Contains(tagLower, "gitparameter") {
 					curParam.Type = "branch"
+				} else if strings.Contains(tagLower, "password") {
+					curParam.Type = "password"
 				}
 			}
 			if curTag == "choices" {
@@ -1957,7 +1866,9 @@ func parseJenkinsXmlParams(xmlContent string) []JobParameterDefItem {
 					curTag = ""
 					continue
 				}
-				if strings.Contains(curParam.Name, "分支") || strings.EqualFold(curParam.Name, "branch") {
+				if curParam.Type == "password" {
+					curParam.DefaultValue = "" // 不把密码返回给前端，留空时构建会使用默认值
+				} else if strings.Contains(curParam.Name, "分支") || strings.EqualFold(curParam.Name, "branch") {
 					curParam.Type = "branch"
 				}
 				params = append(params, *curParam)

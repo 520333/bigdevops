@@ -1,11 +1,16 @@
 package view_server
 
 import (
+	"bigdevops/src/cache"
 	"bigdevops/src/common"
 	"bigdevops/src/config"
 	"bigdevops/src/models"
+	"context"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	v1 "k8s.io/api/core/v1"
@@ -58,7 +63,7 @@ func requireJenkinsJob(c *gin.Context, instanceID uint, jobName, folder string, 
 	return ok
 }
 
-// requireJenkinsJobUpdate 修改 Job 时，原来的项目环境和改后的项目环境都要有权限
+// requireJenkinsJobUpdate 新建或修改 Job 时，原来的项目环境和改后的项目环境都要有权限
 func requireJenkinsJobUpdate(c *gin.Context, sc *config.ServerConfig, req createOrUpdateJobReq, name, folder string) bool {
 	user, err := models.GetUserByUsername(c.GetString(common.GIN_CTX_JWT_USER_NAME))
 	if err != nil {
@@ -79,7 +84,7 @@ func requireJenkinsJobUpdate(c *gin.Context, sc *config.ServerConfig, req create
 		allowed = allowed && models.CheckJobOperationPermission(user, sc.SuperRoleName, job.ProjectName, job.DeployEnv, job.Name, true)
 	}
 	if !allowed {
-		common.Req403WithMessage("你没有修改服务 "+name+" 的权限", c)
+		common.Req403WithMessage("你没有在该项目和环境下保存服务 "+name+" 的权限", c)
 	}
 	return allowed
 }
@@ -139,6 +144,63 @@ func checkBaselineLogAccess(user *models.SystemUser, superRole string, instanceI
 		return "只能查看该服务自己的日志，其他路径请先在服务基线里配置日志路径"
 	}
 	return ""
+}
+
+const agentLogPort = "9091"
+
+var ipv4Regex = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`)
+
+// checkAgentLogTarget 检查主机和容器是否属于该服务，以 Jenkins 任务配置为准：
+// 主机必须出现在任务配置里，容器必须和服务同名或是任务参数里配置的容器名。返回拒绝原因，空表示允许
+func checkAgentLogTarget(configXML, jobName, folder, runtimeType, hostIP, grpcPort, containerName string) string {
+	if grpcPort != agentLogPort {
+		return "不支持自定义 Agent 端口"
+	}
+	if !slices.Contains(ipv4Regex.FindAllString(configXML, -1), hostIP) {
+		return "主机 " + hostIP + " 不在服务 " + jobName + " 的流水线配置里，请先把它加到目标主机参数"
+	}
+	if runtimeType != "docker" {
+		return ""
+	}
+	if _, service, _ := parseFolderAndJobName(folder, jobName); containerName == service {
+		return ""
+	}
+	for _, p := range parseJenkinsXmlParams(configXML) {
+		name := strings.ToLower(p.Name)
+		if (strings.Contains(name, "容器名") || strings.Contains(name, "container")) &&
+			containerName != "" && (containerName == p.DefaultValue || slices.Contains(p.Choices, containerName)) {
+			return ""
+		}
+	}
+	return "容器 " + containerName + " 不属于服务 " + jobName + "，不能查看它的日志"
+}
+
+// checkAgentLogAccess 主机进程和 Docker 日志：读取服务的 Jenkins 配置，检查请求的主机和容器
+func checkAgentLogAccess(c *gin.Context, user *models.SystemUser, superRole string, instanceID uint, runtimeType, hostIP, grpcPort, containerName string) string {
+	if models.IsUserSuperRole(user, superRole) {
+		return ""
+	}
+	jobName, folder := c.Query("jobName"), c.Query("folder")
+	const failed = "读取服务的 Jenkins 配置失败，无法确认主机是否属于该服务，请稍后重试"
+	jcVal, ok := c.Get(common.GIN_CTX_JENKINS_CACHE)
+	if !ok {
+		return failed
+	}
+	client := jcVal.(*cache.JenkinsCache).GetJenkinsClientById(instanceID)
+	if client == nil {
+		return failed
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	job, err := getJenkinsJobHelper(ctx, client, jobName, folder)
+	if err != nil {
+		return failed
+	}
+	configXML, err := job.GetConfig(ctx)
+	if err != nil {
+		return failed
+	}
+	return checkAgentLogTarget(configXML, jobName, folder, runtimeType, hostIP, grpcPort, containerName)
 }
 
 // checkServicePodAccess 检查 Pod 是否属于该服务，返回拒绝原因，空字符串表示允许。

@@ -70,7 +70,7 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 	switch runtimeType {
 	case "bin", "docker":
 		hostIp := strings.TrimSpace(c.Query("hostIp"))
-		grpcPort := c.DefaultQuery("grpcPort", "9091")
+		grpcPort := c.DefaultQuery("grpcPort", agentLogPort)
 		logPath := strings.TrimSpace(c.Query("logPath"))
 		containerName := strings.TrimSpace(c.Query("containerName"))
 
@@ -84,6 +84,11 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 		}
 		if runtimeType == "docker" && containerName == "" {
 			_ = wsConn.WriteMessage(websocket.TextMessage, []byte("[错误] docker 模式必须配置容器名称 containerName\r\n"))
+			return
+		}
+
+		if reason := checkAgentLogAccess(c, user, sc.SuperRoleName, uint(instanceID), runtimeType, hostIp, grpcPort, containerName); reason != "" {
+			_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\x1b[31m[错误] "+reason+"\x1b[0m\r\n"))
 			return
 		}
 
