@@ -3,8 +3,14 @@ package view_server
 import (
 	"bigdevops/src/cache"
 	"bigdevops/src/common"
+	"bigdevops/src/config"
 	"bigdevops/src/models"
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,61 +20,236 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestBuildLogRules(t *testing.T) {
-	for line, want := range map[string]string{
-		"write /app/x.jar: no space left on device":                                                  "构建机磁盘已满",
-		"ERROR: script returned exit code 137":                                                       "内存不足，或进程被强制结束",
-		"fatal: Authentication failed for 'https://git.x/a.git/'":                                    "Git 或 SSH 认证失败",
-		"ERROR: Couldn't find any revision to build. Verify the repository and branch configuration": "分支或标签不存在",
-		"pull access denied for a/b, may require 'docker login': denied: requested access is denied": "拉取镜像失败：镜像不存在或没有权限",
-		"unauthorized: unauthorized to access repository: shop/api, action: push":                    "镜像仓库拒绝访问",
-		"[ERROR] Failed to execute goal: Could not resolve dependencies for project a:b:jar:1":       "依赖下载或解析失败",
-		"[ERROR] /w/src/OrderService.java:[88,20] cannot find symbol":                                "代码编译失败",
-		"src/a.ts(3,5): error TS2304: Cannot find name 'x'.":                                         "代码编译失败",
-		"[ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0":                                  "单元测试没有通过",
-		"error: deployment \"api\" exceeded its progress deadline":                                   "新版本 Pod 没有正常启动",
-		"/bin/sh: mvn: command not found":                                                            "构建环境缺少命令",
-		"dial tcp 10.0.0.1:443: connect: connection refused":                                         "网络连接失败",
-		"+ echo no space left on device":                                                             "",
-		"[WARNING] Could not transfer artifact a:b from central":                                     "",
-		"[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0":                                   "",
+// fakeAI 模拟外部模型，记录收到的请求
+func fakeAI(t *testing.T, reply func(body map[string]any) (int, string)) (*httptest.Server, *[]map[string]any) {
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path != "/v1/chat/completions" || q.Header.Get("Authorization") != "Bearer k-123" {
+			w.WriteHeader(404)
+			return
+		}
+		body := map[string]any{}
+		_ = json.NewDecoder(q.Body).Decode(&body)
+		got = append(got, body)
+		code, text := reply(body)
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(text))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &got
+}
+
+func aiReply(content string) string {
+	b, _ := json.Marshal(gin.H{"choices": []gin.H{{"finish_reason": "stop", "message": gin.H{"content": content}}}})
+	return string(b)
+}
+
+func aiConf(t *testing.T, base string) *config.AIConfig {
+	temp := 0.0
+	cfg, err := checkAIConfig(&config.AIConfig{Enable: true, BaseURL: base + "/v1/", APIKey: "k-123", Model: "m", Temperature: &temp, MaskDomains: []string{"corp.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestCheckAIConfig(t *testing.T) {
+	ok := config.AIConfig{Enable: true, BaseURL: "https://x/v1", APIKey: "k", Model: "m"}
+	got, err := checkAIConfig(&ok)
+	if err != nil || got.TimeoutSeconds != 60 || got.MaxInputChars != 30000 || got.MaxTokens != 4096 || got.Temperature != nil || ok.MaxTokens != 0 {
+		t.Errorf("默认值: %+v %v", got, err)
+	}
+	if _, err := checkAIConfig(nil); err == nil {
+		t.Error("没有配置时应报错")
+	}
+	for _, change := range []func(*config.AIConfig){
+		func(c *config.AIConfig) { c.Enable = false },
+		func(c *config.AIConfig) { c.APIKey = "" },
+		func(c *config.AIConfig) { c.BaseURL = "x.com/v1" },
+		func(c *config.AIConfig) { c.Proxy = "ftp://u:pw@x:1" },
+		func(c *config.AIConfig) { c.Proxy = "127.0.0.1:7890" },
 	} {
-		if got := analyzeBuildLog([]string{line}, 1, ""); got.Title != want || got.Matched != (want != "") {
-			t.Errorf("%s\n得到 %q，应为 %q", line, got.Title, want)
+		c := ok
+		change(&c)
+		if _, err := checkAIConfig(&c); err == nil || strings.Contains(err.Error(), "pw") {
+			t.Errorf("%+v: %v", c, err)
 		}
 	}
 }
 
+func TestAskAI(t *testing.T) {
+	code, text := 200, aiReply("hi")
+	srv, got := fakeAI(t, func(body map[string]any) (int, string) {
+		if _, old := body["max_tokens"]; old && code == 400 {
+			return 400, "use max_completion_tokens instead"
+		}
+		if code == 400 {
+			return 200, aiReply("hi")
+		}
+		return code, text
+	})
+	cfg := aiConf(t, srv.URL)
+	ask := func() (string, error) { return askAI(context.Background(), cfg, "s", "u") }
+	if s, err := ask(); s != "hi" || err != nil {
+		t.Fatal(s, err)
+	}
+	if b := (*got)[0]; b["model"] != "m" || b["temperature"] != 0.0 || b["max_tokens"] != 4096.0 {
+		t.Errorf("请求参数: %v", b)
+	}
+	cfg.Temperature = nil
+	code = 400
+	if s, err := ask(); s != "hi" || err != nil {
+		t.Errorf("应改用 max_completion_tokens: %s %v", s, err)
+	}
+	if b := (*got)[len(*got)-1]; b["max_completion_tokens"] != 4096.0 || b["max_tokens"] != nil || b["temperature"] != nil {
+		t.Errorf("请求参数: %v", b)
+	}
+	code, text = 401, "bad key k-123"
+	if _, err := ask(); err == nil || !strings.Contains(err.Error(), "api_key") || strings.Contains(err.Error(), "k-123") {
+		t.Errorf("401: %v", err)
+	}
+	code, text = 200, `{"choices":[{"finish_reason":"length","message":{"content":"{"}}]}`
+	if _, err := ask(); err == nil || !strings.Contains(err.Error(), "max_tokens") {
+		t.Errorf("截断: %v", err)
+	}
+}
+
+func TestAskAITimeout(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer srv.Close()
+	defer close(stop)
+	cfg := aiConf(t, srv.URL)
+	cfg.TimeoutSeconds = 1
+	if _, err := askAI(context.Background(), cfg, "s", "u"); err == nil || !strings.Contains(err.Error(), "超时") {
+		t.Error(err)
+	}
+}
+
+// 目标地址用不存在的域名，只有真的走了代理才能成功
+func TestAskAIProxy(t *testing.T) {
+	srv, _ := fakeAI(t, func(map[string]any) (int, string) { return 200, aiReply("hi") })
+	target := strings.TrimPrefix(srv.URL, "http://")
+
+	auth := ""
+	httpProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		auth = q.Header.Get("Proxy-Authorization")
+		q.URL.Host, q.RequestURI = target, ""
+		resp, err := http.DefaultClient.Do(q)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer httpProxy.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	socksUser := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		r := bufio.NewReader(c)
+		read := func(n int) []byte { b := make([]byte, n); _, _ = io.ReadFull(r, b); return b }
+		read(int(read(2)[1])) // 认证方式
+		_, _ = c.Write([]byte{5, 2})
+		user := read(int(read(2)[1]))
+		pass := read(int(read(1)[0]))
+		_, _ = c.Write([]byte{1, 0})
+		read(4)
+		host := read(int(read(1)[0]))
+		read(2)
+		_, _ = c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+		socksUser <- string(user) + ":" + string(pass) + "@" + string(host)
+		up, err := net.Dial("tcp", target)
+		if err != nil {
+			return
+		}
+		defer up.Close()
+		go func() { _, _ = io.Copy(up, r) }()
+		_, _ = io.Copy(c, up)
+	}()
+
+	cfg := aiConf(t, "http://ai.invalid")
+	cfg.Proxy = strings.Replace(httpProxy.URL, "://", "://u:p@", 1)
+	if s, err := askAI(context.Background(), cfg, "s", "u"); s != "hi" || auth == "" {
+		t.Errorf("http 代理: %s %v %q", s, err, auth)
+	}
+	cfg.Proxy = "socks5h://u:p@" + ln.Addr().String()
+	if s, err := askAI(context.Background(), cfg, "s", "u"); s != "hi" {
+		t.Errorf("socks5 代理: %s %v", s, err)
+	} else if got := <-socksUser; got != "u:p@ai.invalid" {
+		t.Errorf("socks5 认证或域名不对: %s", got)
+	}
+}
+
 func TestAnalyzeBuildLog(t *testing.T) {
+	reply := "<think>{想一想}</think>```json\n" + `{"category":"代码问题","reason":"缺少方法","owner":"提交人","suggestion":"补上","retry":"没用","lines":[107,999,101]}` + "\n```"
+	srv, got := fakeAI(t, func(map[string]any) (int, string) { return 200, aiReply(reply) })
+	cfg := aiConf(t, srv.URL)
 	log := strings.Split(`[Pipeline] { (Clean)
-rm: old: No such file or directory
-no space left on device
+old
 [Pipeline] // stage
 [Pipeline] { (Build)
-compiling
+password=S3CRET
+pull from 192.168.1.5 git.corp.com
 [ERROR] /w/A.java:[8,2] cannot find symbol
-[ERROR] COMPILATION ERROR
-[Pipeline] // stage
-ERROR: script returned exit code 1`, "\n")
-	got := analyzeBuildLog(log, 101, "Build")
-	if got.Title != "代码编译失败" || got.Stage != "Build" || !got.Truncated {
-		t.Fatalf("应只看失败阶段: %+v", got)
+[Pipeline] // stage`+strings.Repeat("\nafter", 40), "\n")
+	res, err := analyzeBuildLog(context.Background(), cfg, log, 101, "Build")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, l := range got.Evidence {
-		if l.Hit != (l.No == 107) {
-			t.Errorf("行号不对: %+v", got.Evidence)
+	if res.Reason != "缺少方法" || res.Stage != "Build" || res.Model != "m" || !res.Truncated {
+		t.Errorf("%+v", res)
+	}
+	hits := []int{}
+	for _, l := range res.Evidence {
+		if l.Hit {
+			hits = append(hits, l.No)
 		}
 	}
-	// 阶段名对不上时看全部日志，并用日志里的阶段
-	if got = analyzeBuildLog(log, 1, ""); got.Title != "构建机磁盘已满" || got.Stage != "Clean" || got.Truncated {
-		t.Errorf("%+v", got)
+	if len(hits) != 2 || hits[0] != 101 || hits[1] != 107 {
+		t.Errorf("不存在的行号应去掉: %+v", res.Evidence)
 	}
-	got = analyzeBuildLog([]string{"a", "custom check failed", "b", "[Pipeline] End of Pipeline"}, 1, "")
-	if got.Matched || len(got.Evidence) != 3 {
-		t.Errorf("没匹配到时应返回相关日志: %+v", got)
+	if !strings.Contains(res.Evidence[2].Text, "192.168.1.5") {
+		t.Errorf("页面上应保留内网地址: %+v", res.Evidence)
 	}
-	if got = analyzeBuildLog(nil, 1, "x"); got.Matched || len(got.Evidence) != 0 {
-		t.Errorf("空日志: %+v", got)
+	sent := fmt.Sprint((*got)[0]["messages"])
+	for _, bad := range []string{"S3CRET", "192.168.1.5", "corp.com", "139: after"} {
+		if strings.Contains(sent, bad) {
+			t.Errorf("不应发送 %s", bad)
+		}
+	}
+	if !strings.Contains(sent, "107: [ERROR]") || !strings.Contains(sent, "137: after") {
+		t.Error("应发送失败阶段和它后面的几行")
+	}
+
+	cfg.MaxInputChars = 60
+	if _, err = analyzeBuildLog(context.Background(), cfg, []string{strings.Repeat("a", 50), strings.Repeat("中", 50)}, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if sent = fmt.Sprint((*got)[1]["messages"]); !strings.Contains(sent, "2: 中") || strings.Contains(sent, "aaaa") {
+		t.Error("超出最大输入时应保留靠后的部分")
+	}
+	if _, err = analyzeBuildLog(context.Background(), cfg, nil, 1, ""); err == nil || len(*got) != 2 {
+		t.Error("空日志不应调用模型")
+	}
+	for _, bad := range []string{"不知道", `{"reason":""}`, `{"reason":1}`} {
+		if _, _, err := parseAIAnalysis(bad); err == nil {
+			t.Errorf("应报错: %s", bad)
+		}
+	}
+	if res, _, _ := parseAIAnalysis(`{"reason":"x","category":"别的"}`); res == nil || res.Category != "无法判断" {
+		t.Errorf("未知分类: %+v", res)
 	}
 }
 
@@ -116,6 +297,10 @@ func TestRedactLog(t *testing.T) {
 
 func TestAnalyzeJenkinsBuild(t *testing.T) {
 	r, call := setupAccessTest(t)
+	ai, _ := fakeAI(t, func(map[string]any) (int, string) {
+		return 200, aiReply(`{"category":"代码问题","reason":"缺少方法","lines":[3]}`)
+	})
+	var aiCfg *config.AIConfig
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		send := func(v interface{}) { _ = json.NewEncoder(w).Encode(v) }
@@ -145,7 +330,13 @@ func TestAnalyzeJenkinsBuild(t *testing.T) {
 	defer srv.Close()
 	jc := cache.NewJenkinsCache(nil)
 	jc.JenkinsClientMap[1] = gojenkins.CreateJenkins(nil, srv.URL, "u", "p")
-	r.GET("/logs", func(c *gin.Context) { c.Set(common.GIN_CTX_JENKINS_CACHE, jc); getJenkinsBuildLogs(c) })
+	r.GET("/logs", func(c *gin.Context) {
+		sc := *c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
+		sc.AIC = aiCfg
+		c.Set(common.GIN_CTX_CONFIG_CONFIG, &sc)
+		c.Set(common.GIN_CTX_JENKINS_CACHE, jc)
+		getJenkinsBuildLogs(c)
+	})
 	roleUser(t, "root", addRole(t, "super"))
 	roleUser(t, "guest", addRole(t, "guest"))
 	job := &models.JenkinsJob{Name: "api", ProjectName: "shop"}
@@ -155,8 +346,12 @@ func TestAnalyzeJenkinsBuild(t *testing.T) {
 		_, b := call(user, "GET", "/logs?view=analysis&instanceId=1&jobName=api&folder=shop&buildNumber="+num, "")
 		return b
 	}
+	if b := get("root", "5"); !strings.Contains(b, "没有开启") {
+		t.Error(b)
+	}
+	aiCfg = aiConf(t, ai.URL)
 	b := get("root", "5")
-	for _, want := range []string{`"matched":true`, `"stage":"Build"`, "代码编译失败", "token=***", `"no":3`} {
+	for _, want := range []string{`"stage":"Build"`, "缺少方法", "token=***", `"no":3`} {
 		if !strings.Contains(b, want) {
 			t.Errorf("缺少 %s: %s", want, b)
 		}

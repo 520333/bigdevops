@@ -136,3 +136,16 @@ archery:
   base_url: "http://192.168.50.100:9123"
   username: "admin"
   password: "hk88889999"
+
+############ 外部大模型 (分析 Jenkins 构建失败原因)。构建日志脱敏后会发送到这个地址
+ai:
+  enable: false
+  base_url: "https://api.example.com/v1" # 兼容 OpenAI 格式的接口地址，会自动补上 /chat/completions
+  api_key: "your_api_key"
+  model: "your_model_name"
+  proxy: "" # 不填则直连。如 http://127.0.0.1:7890、socks5://user:pass@127.0.0.1:1080；要由代理解析域名用 socks5h://
+  timeout_seconds: 60 # 最大 300。前面有 nginx 时，proxy_read_timeout 要比它大
+  temperature: 0.2 # 有的模型不支持，报错时删掉这一行
+  max_input_chars: 30000 # 最多发送多少个字符的日志，超出时保留靠近失败位置的部分
+  max_tokens: 4096 # 模型最多输出多少 token。推理模型的思考过程也算在内，可适当调大
+  mask_domains: [] # 发送前要隐藏的内部域名，包括子域名，如 ["corp.example.com"]

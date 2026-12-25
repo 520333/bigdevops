@@ -10,6 +10,7 @@ const redactedText = "***"
 var (
 	redactKeyBegin = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
 	redactKeyEnd   = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
+	privateIP      = regexp.MustCompile(`\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b`)
 	redactCard     = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 
 	redactRules = []struct {
@@ -71,4 +72,25 @@ func isCardNumber(s string) bool {
 		sum += n
 	}
 	return sum > 0 && sum%10 == 0
+}
+
+// newInternalMasker 发给外部模型前，再隐藏内网 IP 和指定的内部域名。页面上显示的日志不做这一步，方便排查
+func newInternalMasker(domains []string) func(string) string {
+	var parts []string
+	for _, d := range domains {
+		if d = strings.Trim(strings.TrimSpace(d), "."); d != "" {
+			parts = append(parts, regexp.QuoteMeta(d))
+		}
+	}
+	var domainRe *regexp.Regexp
+	if len(parts) > 0 {
+		domainRe = regexp.MustCompile(`(?i)(?:[\w-]+\.)*(?:` + strings.Join(parts, "|") + `)\b`)
+	}
+	return func(s string) string {
+		s = privateIP.ReplaceAllString(s, "[内网地址]")
+		if domainRe != nil {
+			s = domainRe.ReplaceAllString(s, "[内部域名]")
+		}
+		return s
+	}
 }

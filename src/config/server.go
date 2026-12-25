@@ -34,6 +34,7 @@ type ServerConfig struct {
 	ArtifactC                       *ArtifactConfig      `yaml:"artifact"`
 	//ArtifactoryC                    *ArtifactoryConfig   `yaml:"artifactory"`
 	ArcheryC      *ArcheryConfig `yaml:"archery"`
+	AIC           *AIConfig      `yaml:"ai"`
 	EnableSwagger bool           `yaml:"enable_swagger"`
 	// 监控主机下载 Prometheus、AlertManager 配置时要带的口令，不填则不校验
 	ConfigDownloadToken string `yaml:"config_download_token"`
@@ -52,6 +53,20 @@ type ArcheryConfig struct {
 	BaseURL  string `yaml:"base_url"` // 如: https://archery.cathayquantum.net 或 http://192.168.50.100:9123
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+}
+
+// AIConfig 外部大模型，用于分析构建失败原因。接口要兼容 OpenAI 的 /chat/completions
+type AIConfig struct {
+	Enable         bool     `yaml:"enable"`
+	BaseURL        string   `yaml:"base_url"` // 如: https://api.example.com/v1
+	APIKey         string   `yaml:"api_key"`
+	Model          string   `yaml:"model"`
+	Proxy          string   `yaml:"proxy"`           // http://、https://、socks5://、socks5h://，可带账号密码；不填则直连
+	TimeoutSeconds int      `yaml:"timeout_seconds"` // 默认 60，最大 300
+	Temperature    *float64 `yaml:"temperature"`     // 不填则不发送，用模型自己的默认值
+	MaxInputChars  int      `yaml:"max_input_chars"` // 最多发送多少个字符的日志，默认 30000
+	MaxTokens      int      `yaml:"max_tokens"`      // 模型最多输出多少 token，默认 4096
+	MaskDomains    []string `yaml:"mask_domains"`    // 发送前要隐藏的内部域名，包括子域名
 }
 
 // ArtifactConfig 制品中心统一管理结构
