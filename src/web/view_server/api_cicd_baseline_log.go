@@ -27,6 +27,10 @@ import (
 // 2. docker: 宿主机运行的 Docker 容器日志 (服务端主动通过 gRPC 连接 Agent 拉取)
 // 3. k8s: K8s 集群 Pod 日志 (通过 client-go Pod Log Stream 持续拉取)
 func wsBaselineRealtimeLogs(c *gin.Context) {
+	if c.Query("view") == "pods" {
+		getBaselinePods(c) // 选择日志用的 Pod 列表，见 api_cicd_baseline_pods.go
+		return
+	}
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 
 	runtimeType := strings.ToLower(strings.TrimSpace(c.Query("runtimeType")))
