@@ -117,7 +117,7 @@ func GetJenkinsJobListByParamWithUser(param *JenkinsJobQueryParam, user *SystemU
 		query = query.Where("deploy_env = ? OR deploy_env LIKE ?", param.DeployEnv, "%"+param.DeployEnv+"%")
 	}
 	if param.Lang != "" {
-		query = query.Where("lang = ? OR lang LIKE ?", param.Lang, "%"+param.Lang+"%")
+		query = query.Where("lang IN ?", QueryLangs(param.Lang))
 	}
 	if param.Keyword != "" {
 		kw := "%" + param.Keyword + "%"

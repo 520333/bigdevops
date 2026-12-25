@@ -8,7 +8,7 @@ import (
 type JenkinsPipelineConfig struct {
 	Model
 	Name string `json:"name" gorm:"type:varchar(128);not null;comment:流水线配置名称"`
-	Lang string `json:"lang" gorm:"type:varchar(32);default:'Vue/TS';comment:适用语言(Vue/TS/Java/Go/Python/PHP)"`
+	Lang string `json:"lang" gorm:"type:varchar(32);default:'Vue';comment:适用语言(Vue/React/Java/Go/Python等)"`
 	//AgentNode      string `json:"agentNode" gorm:"type:varchar(64);default:'any';comment:构建节点"`
 	Description    string `json:"description" gorm:"type:varchar(255);comment:描述说明"`
 	PipelineScript string `json:"pipelineScript" gorm:"type:text;comment:Jenkinsfile(Groovy DSL流水线定义)"`
@@ -49,11 +49,19 @@ func GetJenkinsPipelineConfigById(id uint) (*JenkinsPipelineConfig, error) {
 	return &dbObj, nil
 }
 
+// QueryLangs 返回按语言查询时要匹配的值。旧数据的语言是合写的 Vue/TS，查 Vue 或 TypeScript 时都要包含
+func QueryLangs(lang string) []string {
+	if lang == "Vue" || lang == "TypeScript" {
+		return []string{lang, "Vue/TS"}
+	}
+	return []string{lang}
+}
+
 func GetJenkinsPipelineConfigList(lang string, keyword string) ([]*JenkinsPipelineConfig, error) {
 	var objs []*JenkinsPipelineConfig
 	query := Db.Model(&JenkinsPipelineConfig{})
 	if lang != "" {
-		query = query.Where("lang = ?", lang)
+		query = query.Where("lang IN ?", QueryLangs(lang))
 	}
 	if keyword != "" {
 		query = query.Where("name LIKE ? OR description LIKE ?", "%"+keyword+"%", "%"+keyword+"%")

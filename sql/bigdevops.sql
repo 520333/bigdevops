@@ -132,7 +132,7 @@ CREATE TABLE `jenkins_pipeline_config` (
   `created_at` datetime(3) DEFAULT NULL,
   `updated_at` datetime(3) DEFAULT NULL,
   `name` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '流水线配置名称',
-  `lang` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT 'Vue/TS' COMMENT '适用语言(Vue/TS/Java/Go/Python)',
+  `lang` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT 'Vue' COMMENT '适用语言(Vue/TS/Java/Go/Python)',
   `agent_node` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT 'master' COMMENT '构建节点',
   `description` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '描述说明',
   `stage_ids` longtext COLLATE utf8mb4_unicode_ci COMMENT '关联Stage的ID列表与顺序',

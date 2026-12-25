@@ -86,7 +86,7 @@ func autoExecuteOrderRobotTask(sc *config.ServerConfig, jc *cache.JenkinsCache, 
 	projectType := strings.TrimSpace(getFormString(form, "project_type"))
 	lang := "Java"
 	if projectType == "frontend" {
-		lang = "Vue/TS"
+		lang = "Vue"
 	}
 
 	// 8. 智能推导 JobName 与 Folder (严格遵循规范: {repo_name}-{deploy_env})
@@ -140,7 +140,7 @@ func autoExecuteOrderRobotTask(sc *config.ServerConfig, jc *cache.JenkinsCache, 
 
 	if pipelineScript == "" {
 		var defaultTpl models.JenkinsPipelineConfig
-		if err := models.Db.Where("lang = ?", lang).First(&defaultTpl).Error; err == nil {
+		if err := models.Db.Where("lang IN ?", models.QueryLangs(lang)).First(&defaultTpl).Error; err == nil {
 			pipelineScript = defaultTpl.PipelineScript
 		} else {
 			_ = models.Db.First(&defaultTpl).Error
