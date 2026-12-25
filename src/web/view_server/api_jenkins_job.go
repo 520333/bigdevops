@@ -1686,6 +1686,10 @@ func stripJenkinsAnnotations(logStr string) string {
 
 // getJenkinsBuildLogs 增量拉取彩色日志接口，同步修正并写进当前工作真实状态与期数 (Count / Status)
 func getJenkinsBuildLogs(c *gin.Context) {
+	if c.Query("view") == "analysis" {
+		analyzeJenkinsBuild(c) // 分析失败原因，见 api_jenkins_analyze.go
+		return
+	}
 	client, instanceId, ok := getJenkinsClientFromCtx(c)
 	if !ok {
 		return
