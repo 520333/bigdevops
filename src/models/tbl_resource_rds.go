@@ -136,9 +136,17 @@ func GetResourceRdsUidAndHash() (map[string]string, error) {
 func GetResourceRdsByHostOrIp(val string) (*ResourceRds, error) {
 	var rds ResourceRds
 	// RDS 的地址存在 Host 字段里
-	err := Db.Where("host LIKE ?", "%"+val+"%").First(&rds).Error
+	err := Db.Where("host LIKE ?", "%"+val+"%").Where(notOffline("db_instance_status")).First(&rds).Error
 	if err != nil {
 		return nil, err
 	}
 	return &rds, nil
+}
+
+func (obj *ResourceRds) OfflineSince() *time.Time {
+	return offlineSince(obj.DBInstanceStatus, obj.UpdatedAt)
+}
+
+func (obj *ResourceRds) MarkOffline() error {
+	return Db.Model(&ResourceRds{}).Where("id = ?", obj.ID).Updates(offlineFields("db_instance_status", obj.DBInstanceId)).Error
 }

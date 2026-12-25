@@ -549,7 +549,7 @@ func getLeafStreeNodeBindIps(c *gin.Context) {
 		}
 		for _, ecs := range leafNode.BindEcss {
 			// 解决报错2：PrivateIpAddress 是 StringArray，提取第一个 IP
-			if len(ecs.PrivateIpAddress) == 0 {
+			if len(ecs.PrivateIpAddress) == 0 || ecs.Status == models.ResourceStatusOffline {
 				continue // 如果没有私网IP则跳过
 			}
 			primaryIp := ecs.PrivateIpAddress[0] // 取出数组中的第一个 IP 字符串

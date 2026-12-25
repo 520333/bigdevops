@@ -318,7 +318,7 @@ func getEcsForSelect(c *gin.Context) {
 	for _, obj := range objs {
 		obj := obj
 		obj.FillFrontAllData()
-		if obj.Value != "" {
+		if obj.Value != "" && obj.Status != models.ResourceStatusOffline {
 			res = append(res, common.CommonSelectOneItem{
 				Label: obj.Label,
 				Value: obj.Value,

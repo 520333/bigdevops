@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -143,7 +144,7 @@ func GetResourceLbUidAndHash() (map[string]string, error) {
 func GetResourceElbByDnsName(dnsName string) (*ResourceElb, error) {
 	var elb ResourceElb
 	// 使用精确匹配，因为 ELB 的 dns_name 是唯一的
-	err := Db.Where("dns_name = ?", dnsName).First(&elb).Error
+	err := Db.Where("dns_name = ?", dnsName).Where(notOffline("status")).First(&elb).Error
 	if err != nil {
 		return nil, err
 	}
@@ -153,9 +154,26 @@ func GetResourceElbByDnsName(dnsName string) (*ResourceElb, error) {
 func GetResourceElbByIp(ip string) (*ResourceElb, error) {
 	var elb ResourceElb
 	// ELB 表中对应的字段也是 PublicIpAddresses 和 PrivateIpAddress
-	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).First(&elb).Error
+	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).Where(notOffline("status")).First(&elb).Error
 	if err != nil {
 		return nil, err
 	}
 	return &elb, nil
+}
+
+func (obj *ResourceElb) OfflineSince() *time.Time {
+	return offlineSince(obj.Status, obj.UpdatedAt)
+}
+
+func (obj *ResourceElb) MarkOffline() error {
+	return Db.Model(&ResourceElb{}).Where("id = ?", obj.ID).Updates(offlineFields("status", obj.LoadBalancerId)).Error
+}
+
+// CloudInfo AWS 负载均衡没有存地区，从 ARN（arn:aws:elasticloadbalancing:地区:...）里取
+func (obj *ResourceElb) CloudInfo() ResourceCommon {
+	info := obj.ResourceCommon
+	if parts := strings.Split(obj.LoadBalancerId, ":"); info.ZoneId == "" && len(parts) > 3 && parts[0] == "arn" {
+		info.ZoneId = parts[3]
+	}
+	return info
 }

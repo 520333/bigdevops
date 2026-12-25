@@ -181,7 +181,7 @@ func GetResourceEcsUidAndHash() (map[string]string, error) {
 
 func GetResourceEcsByIp(ip string) (*ResourceEcs, error) {
 	var ecs ResourceEcs
-	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).First(&ecs).Error
+	err := Db.Where(whereIP(ip, "public_ip_addresses", "private_ip_address")).Where(notOffline("status")).First(&ecs).Error
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +201,10 @@ func GetResourceEcsBySnOrIP(sn string, ip string) (*ResourceEcs, error) {
 
 	// 2. 如果 sn 未命中且 ip 不为空，按内网IP/公网IP检索 (防空IP误匹配)
 	if ip != "" {
-		err := Db.Where(whereIP(ip, "private_ip_address", "public_ip_addresses")).First(&ecs).Error
+		// IP 可能已经分给新机器，优先取没有下线的
+		err := Db.Where(whereIP(ip, "private_ip_address", "public_ip_addresses")).
+			Order("CASE WHEN status = '" + ResourceStatusOffline + "' THEN 1 ELSE 0 END").
+			First(&ecs).Error
 		if err == nil {
 			return &ecs, nil
 		}
@@ -248,4 +251,12 @@ func (obj *ResourceEcs) FillFrontAllData() {
 	if obj.Value == "" {
 		obj.Value = hostName
 	}
+}
+
+func (obj *ResourceEcs) OfflineSince() *time.Time {
+	return offlineSince(obj.Status, obj.UpdatedAt)
+}
+
+func (obj *ResourceEcs) MarkOffline() error {
+	return Db.Model(&ResourceEcs{}).Where("id = ?", obj.ID).Updates(offlineFields("status", obj.InstanceId)).Error
 }

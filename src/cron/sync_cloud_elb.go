@@ -143,12 +143,14 @@ func (cm *CronManager) RunSyncCloudResourceElb(ctx context.Context) {
 		if err != nil || dbObj == nil {
 			continue
 		}
-		err = dbObj.DeleteOne()
+		deleted, err := cm.retireAsset(uid, dbObj)
 		if err != nil {
 			cm.Sc.Logger.Error("删除elb错误", zap.Error(err), zap.String("uid", uid))
 			continue
 		}
-		suDelNum++
+		if deleted {
+			suDelNum++
+		}
 	}
 
 	tookSeconds := time.Since(start).Seconds()

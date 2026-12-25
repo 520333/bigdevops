@@ -124,10 +124,11 @@ func (cm *CronManager) RunSyncCloudResourceRds(ctx context.Context) {
 	for _, uid := range toDelUids {
 		dbObj, err := models.GetResourceRdsByInstanceId(uid) // 需在models实现该方法
 		if err == nil && dbObj != nil {
-			if err = dbObj.DeleteOne(); err == nil {
-				suDelNum++
-			} else {
+			deleted, err := cm.retireAsset(uid, dbObj)
+			if err != nil {
 				cm.Sc.Logger.Error("删除RDS错误", zap.Error(err), zap.String("uid", uid))
+			} else if deleted {
+				suDelNum++
 			}
 		}
 	}

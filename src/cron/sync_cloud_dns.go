@@ -41,19 +41,12 @@ func (cm *CronManager) RunSyncCloudResourceDns(ctx context.Context) {
 	cm.SetDnsSynced(false)      // 标记开始
 	defer cm.SetDnsSynced(true) // 确保无论如何最后都会置回 true
 
-	// 1. 获取本地数据库所有 DNS 的 Hash 映射
-	dbUidHashM, err := models.GetResourceDnsUidAndHash()
-	if err != nil {
-		cm.Sc.Logger.Error("获取本地 DNS Hash 失败", zap.Error(err))
-		return
-	}
-
 	allDns := &sync.Map{}
 
 	// 初始化 workerpool，并发数设为 5 (可根据实际情况调整)
 	wp := workerpool.New(5)
 
-	// 2. 提交 GoDaddy 同步任务（按单个域名粒度投递）
+	// 1. 提交 GoDaddy 同步任务（按单个域名粒度投递）
 	if cm.Sc.PublicCloudSyncC.GodaddyDns != nil && cm.Sc.PublicCloudSyncC.GodaddyDns.Enable {
 		domains := cm.Sc.PublicCloudSyncC.GodaddyDns.Domains
 		if len(domains) == 0 {
@@ -75,7 +68,7 @@ func (cm *CronManager) RunSyncCloudResourceDns(ctx context.Context) {
 		}
 	}
 
-	// 3. 提交 Dynadot 同步任务（按单个域名粒度投递）
+	// 2. 提交 Dynadot 同步任务（按单个域名粒度投递）
 	if cm.Sc.PublicCloudSyncC.DynadotDns != nil && cm.Sc.PublicCloudSyncC.DynadotDns.Enable {
 		for _, domain := range cm.Sc.PublicCloudSyncC.DynadotDns.Domains {
 			domain := domain // 避免闭包变量捕获问题
@@ -88,8 +81,8 @@ func (cm *CronManager) RunSyncCloudResourceDns(ctx context.Context) {
 	// 阻塞等待所有域名的 API 抓取任务完成
 	wp.StopWait()
 
-	// 4. 增量对比与入库逻辑
-	cm.RunSyncCloudResourceDnsToDb(allDns, dbUidHashM)
+	// 3. 增量对比与入库逻辑
+	cm.RunSyncCloudResourceDnsToDb(allDns)
 }
 
 // GodaddyDomainItem 对应 GoDaddy 获取域名列表 API 的单个域名结构
@@ -156,8 +149,7 @@ func (cm *CronManager) RunSyncOneDomainGodaddy(domain string, allDns *sync.Map) 
 		dnsObj.Hash = dnsObj.GenHash()
 
 		// 注意：此处不查库，统一推迟到入库对比阶段，防止并发打挂数据库
-		uid := fmt.Sprintf("%s-%s-%s", dnsObj.Domain, dnsObj.Name, dnsObj.Type)
-		allDns.Store(uid, dnsObj)
+		allDns.Store(dnsObj.Key(), dnsObj)
 	}
 }
 
@@ -174,81 +166,126 @@ func (cm *CronManager) RunSyncOneDomainDynadot(domain string, allDns *sync.Map) 
 	}
 	dnsObj.Hash = dnsObj.GenHash()
 
-	uid := fmt.Sprintf("%s-%s-%s", dnsObj.Domain, dnsObj.Name, dnsObj.Type)
-	allDns.Store(uid, dnsObj)
+	allDns.Store(dnsObj.Key(), dnsObj)
+}
+
+// diffDns 对比云上和本地的解析记录
+// 先按记录值匹配；同一名称和类型下剩余的两两配对，视为修改了记录值，沿用本地 ID，服务树绑定不会丢
+func diffDns(remote, local []*models.ResourceDns) (toAdd, toMod, toDel []*models.ResourceDns) {
+	type group struct{ domain, name, recordType string }
+	groupOf := func(d *models.ResourceDns) group { return group{d.Domain, d.Name, d.Type} }
+
+	localByKey := make(map[string]*models.ResourceDns, len(local))
+	for _, d := range local {
+		if _, ok := localByKey[d.Key()]; ok {
+			toDel = append(toDel, d) // 完全重复的记录
+			continue
+		}
+		localByKey[d.Key()] = d
+	}
+	modify := func(d, old *models.ResourceDns) {
+		d.ID, d.CreatedAt = old.ID, old.CreatedAt
+		toMod = append(toMod, d)
+	}
+
+	var unmatched []*models.ResourceDns
+	for _, d := range remote {
+		old, ok := localByKey[d.Key()]
+		if !ok {
+			unmatched = append(unmatched, d)
+			continue
+		}
+		delete(localByKey, d.Key())
+		if old.Hash != d.Hash {
+			modify(d, old)
+		}
+	}
+	rest := make(map[group][]*models.ResourceDns)
+	for _, d := range local {
+		if localByKey[d.Key()] == d {
+			rest[groupOf(d)] = append(rest[groupOf(d)], d)
+		}
+	}
+	for _, d := range unmatched {
+		g := groupOf(d)
+		if len(rest[g]) == 0 {
+			toAdd = append(toAdd, d)
+			continue
+		}
+		modify(d, rest[g][0])
+		rest[g] = rest[g][1:]
+	}
+	for _, list := range rest {
+		toDel = append(toDel, list...)
+	}
+	return toAdd, toMod, toDel
+}
+
+// dnsSynced 该域名是否启用了同步，没有同步的域名不能删除本地记录
+func (cm *CronManager) dnsSynced(d *models.ResourceDns) bool {
+	c := cm.Sc.PublicCloudSyncC
+	if d.Vendor != "godaddy" || c == nil || c.GodaddyDns == nil || !c.GodaddyDns.Enable {
+		return false
+	}
+	if len(c.GodaddyDns.Domains) == 0 {
+		return true // 没有指定域名时同步账号下的全部域名
+	}
+	for _, domain := range c.GodaddyDns.Domains {
+		if strings.EqualFold(domain, d.Domain) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunSyncCloudResourceDnsToDb 处理全量数据与本地数据的比对并执行数据库操作
-func (cm *CronManager) RunSyncCloudResourceDnsToDb(allDns *sync.Map, dbUidHashM map[string]string) {
+func (cm *CronManager) RunSyncCloudResourceDnsToDb(allDns *sync.Map) {
 	start := time.Now()
-	toAddSet := make([]*models.ResourceDns, 0)
-	toModSet := make([]*models.ResourceDns, 0)
-	var toDelUids []string
-	localUidSet := make(map[string]struct{})
-
-	var toAddNum, toModNum, toDelNum int
-	var suAddNum, suModNum, suDelNum int
-
-	// 1. 遍历远端抓取到的数据，计算新增和更新
-	allDns.Range(func(k, v interface{}) bool {
-		uid := k.(string)
-		dnsObj := v.(*models.ResourceDns)
-		localUidSet[uid] = struct{}{}
-		dbHash, ok := dbUidHashM[uid]
-		if !ok {
-			// 本地不存在，需新增
-			toAddSet = append(toAddSet, dnsObj)
-			toAddNum++
-		} else if dbHash != dnsObj.Hash {
-			// Hash 不一致，需更新
-			toModSet = append(toModSet, dnsObj)
-			toModNum++
-		}
+	fetchFailed := cm.takeFetchFailed(allDns)
+	var local []*models.ResourceDns
+	if err := models.Db.Order("id").Find(&local).Error; err != nil {
+		cm.Sc.Logger.Error("获取本地 DNS 失败，本轮不同步", zap.Error(err))
+		return
+	}
+	var remote []*models.ResourceDns
+	allDns.Range(func(_, v interface{}) bool {
+		remote = append(remote, v.(*models.ResourceDns))
 		return true
 	})
 
-	// 2. 遍历本地数据，计算需要删除的冗余数据
-	for uid := range dbUidHashM {
-		if _, ok := localUidSet[uid]; !ok {
-			toDelUids = append(toDelUids, uid)
-			toDelNum++
-		}
+	toAdd, toMod, toDel := diffDns(remote, local)
+	var suAddNum, suModNum, suDelNum int
+	logFail := func(action string, d *models.ResourceDns, err error) {
+		cm.Sc.Logger.Error(action+" DNS 记录失败", zap.Error(err),
+			zap.String("domain", d.Domain), zap.String("name", d.Name), zap.String("type", d.Type))
 	}
 
-	// 3. 执行数据库变更 (按序: 新增 -> 更新 -> 删除)
-	for _, obj := range toAddSet {
-		// 入库前关联计算
+	// 执行数据库变更 (按序: 新增 -> 更新 -> 删除)，入库前先计算关联的资产
+	for _, obj := range toAdd {
 		cm.associateDnsWithAsset(obj)
-		if err := obj.CreateOne(); err == nil {
-			suAddNum++
+		if err := obj.CreateOne(); err != nil {
+			logFail("新增", obj, err)
+			continue
 		}
+		suAddNum++
 	}
-
-	for _, obj := range toModSet {
-		old, _ := models.GetResourceDnsByUid(obj.Domain, obj.Name, obj.Type)
-		if old != nil {
-			obj.ID = old.ID
-			// 更新前关联计算
-			cm.associateDnsWithAsset(obj)
-			if err := obj.UpdateOne(); err == nil {
-				suModNum++
-			}
+	for _, obj := range toMod {
+		cm.associateDnsWithAsset(obj)
+		if err := obj.UpdateOne(); err != nil {
+			logFail("更新", obj, err)
+			continue
 		}
+		suModNum++
 	}
-
-	if cm.takeFetchFailed(allDns) {
-		toDelUids = nil
-	}
-	for _, uid := range toDelUids {
-		parts := strings.Split(uid, "-")
-		if len(parts) == 3 {
-			old, _ := models.GetResourceDnsByUid(parts[0], parts[1], parts[2])
-			if old != nil {
-				if err := old.DeleteOne(); err == nil {
-					suDelNum++
-				}
-			}
+	for _, obj := range toDel {
+		if fetchFailed || !cm.dnsSynced(obj) {
+			continue
 		}
+		if err := obj.DeleteOne(); err != nil {
+			logFail("删除", obj, err)
+			continue
+		}
+		suDelNum++
 	}
 
 	// ====================================================================
@@ -281,11 +318,11 @@ func (cm *CronManager) RunSyncCloudResourceDnsToDb(allDns *sync.Map, dbUidHashM 
 
 	tookSeconds := time.Since(start).Seconds()
 	cm.Sc.Logger.Info("同步 DNS 结果打印",
-		zap.Int("远端抓取总数", len(localUidSet)),
-		zap.Int("本地数据库总数", len(dbUidHashM)),
-		zap.Int("toAddNum", toAddNum),
-		zap.Int("toModNum", toModNum),
-		zap.Int("toDelNum", toDelNum),
+		zap.Int("远端抓取总数", len(remote)),
+		zap.Int("本地数据库总数", len(local)),
+		zap.Int("toAddNum", len(toAdd)),
+		zap.Int("toModNum", len(toMod)),
+		zap.Int("toDelNum", len(toDel)),
 		zap.Int("suAddNum", suAddNum),
 		zap.Int("suModNum", suModNum),
 		zap.Int("suDelNum", suDelNum),

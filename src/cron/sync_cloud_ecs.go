@@ -153,12 +153,15 @@ func (cm *CronManager) RunSyncCloudResourceEcs(ctx context.Context) {
 			)
 			continue
 		}
-		err = dbObj.DeleteOne()
+		deleted, err := cm.retireAsset(uid, dbObj)
 		if err != nil {
 			cm.Sc.Logger.Error("删除ecs错误",
 				zap.Error(err),
 				zap.Any("uid", uid),
 			)
+			continue
+		}
+		if !deleted {
 			continue
 		}
 		cm.Sc.Logger.Info("ecs 删除成功",

@@ -1,15 +1,18 @@
 package cron
 
 import (
+	"bigdevops/src/config"
 	"bigdevops/src/models"
 	"context"
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/util/wait"
 	//openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	//ecs20140526 "github.com/alibabacloud-go/ecs-20140526/v7/client"
@@ -142,4 +145,59 @@ func (cm *CronManager) takeFetchFailed(all *sync.Map) bool {
 		cm.Sc.Logger.Warn("云资源没有拉取完整，本轮不删除本地记录")
 	}
 	return failed
+}
+
+// offlineKeepDays 云上已经没有的资源，标记下线后保留的天数，期间服务树绑定不变
+const offlineKeepDays = 7
+
+type cloudAsset interface {
+	CloudInfo() models.ResourceCommon
+	OfflineSince() *time.Time
+	MarkOffline() error
+	DeleteOne() error
+}
+
+// retireAsset 处理云上没有查到的资源：先标记下线，过了保留期再删除。返回是否已删除
+func (cm *CronManager) retireAsset(uid string, asset cloudAsset) (bool, error) {
+	info := asset.CloudInfo()
+	if !accountSynced(cm.Sc.PublicCloudSyncC, info) {
+		return false, nil // 所属账号或地区本轮没有同步，不能说明资源没了
+	}
+	since := asset.OfflineSince()
+	if since == nil {
+		cm.Sc.Logger.Warn("云上没有查到该资源，标记为已下线", zap.String("uid", uid), zap.String("account", info.AccountName))
+		return false, asset.MarkOffline()
+	}
+	if time.Since(*since) < offlineKeepDays*24*time.Hour {
+		return false, nil
+	}
+	return true, asset.DeleteOne()
+}
+
+// accountSynced 资源所属的账号和地区是否启用了同步
+func accountSynced(c *config.PublicCloudSync, info models.ResourceCommon) bool {
+	if c == nil {
+		return false
+	}
+	enabled, disabled := false, false
+	check := func(vendor, account, region string, enable bool) {
+		// 入库的账号名是 "名称(账号ID)"
+		if info.Vendor != vendor || (info.AccountName != account && !strings.HasPrefix(info.AccountName, account+"(")) ||
+			!strings.HasPrefix(info.ZoneId, region) && info.ZoneId != "" {
+			return
+		}
+		if enable {
+			enabled = true
+		} else {
+			disabled = true
+		}
+	}
+	for _, a := range c.AliCloud {
+		check("aliyun", a.AccountName, a.RegionId, a.Enable)
+	}
+	for _, a := range c.AwsCloud {
+		check("aws", a.AccountName, a.RegionId, a.Enable)
+	}
+	// 不知道地区时，只要账号下有停用的地区就不处理
+	return enabled && (info.ZoneId != "" || !disabled)
 }

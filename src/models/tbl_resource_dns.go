@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
+
+	"gorm.io/gorm/clause"
 )
 
 type ResourceDns struct {
@@ -40,33 +43,14 @@ func (r *ResourceDns) UpdateOne() error {
 	return Db.Save(r).Error
 }
 
-// DeleteOne 删除
+// DeleteOne 删除，同时解除服务树绑定
 func (r *ResourceDns) DeleteOne() error {
-	return Db.Delete(r).Error
+	return Db.Select(clause.Associations).Delete(r).Error
 }
 
-// GetResourceDnsUidAndHash 获取当前所有 DNS 记录的 Hash 映射
-func GetResourceDnsUidAndHash() (map[string]string, error) {
-	var list []ResourceDns
-	err := Db.Find(&list).Error
-	if err != nil {
-		return nil, err
-	}
-
-	result := make(map[string]string)
-	for _, item := range list {
-		// UID 确保唯一性: 域名 + 主机记录 + 类型
-		uid := fmt.Sprintf("%s-%s-%s", item.Domain, item.Name, item.Type)
-		result[uid] = item.Hash
-	}
-	return result, nil
-}
-
-// GetResourceDnsByUid 根据 UID (Domain-Name-Type) 获取记录
-func GetResourceDnsByUid(domain, name, rtype string) (*ResourceDns, error) {
-	var res ResourceDns
-	err := Db.Where("domain = ? AND name = ? AND type = ?", domain, name, rtype).First(&res).Error
-	return &res, err
+// Key 一条解析记录的唯一标识。同一名称和类型可以有多个值，所以包含记录值
+func (r *ResourceDns) Key() string {
+	return strings.Join([]string{r.Domain, r.Name, r.Type, r.Value}, "\x00")
 }
 
 func (r *ResourceDns) UpdateBindNodes(nodes []*StreeNode) error {
