@@ -1,6 +1,7 @@
 package view_server
 
 import (
+	"context"
 	"bigdevops/src/cache"
 	"bigdevops/src/common"
 	"bigdevops/src/config"
@@ -17,7 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
-	"k8s.io/client-go/tools/remotecommand"
 )
 
 func TestRolePermissions(t *testing.T) {
@@ -210,7 +210,9 @@ func TestTerminalPaste(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		s := &TerminalSession{wsConn: conn, sizeChan: make(chan remotecommand.TerminalSize, 1)}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s := newTerminalSession(ctx, cancel, conn)
 		var all strings.Builder
 		buf := make([]byte, 100)
 		for {

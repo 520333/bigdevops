@@ -25,6 +25,7 @@ type fakeJenkins struct {
 	mu      sync.Mutex
 	jobs    map[string]bool // 完整名称
 	broken  bool            // 所有查询返回 500
+	config  string          // 替换默认的任务配置
 	script  func(script string) string
 	deleted []string
 	builds  []string
@@ -76,6 +77,8 @@ func (f *fakeJenkins) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "<html>", 500)
 	case !f.jobs[name]:
 		http.Error(w, "<html>", 404)
+	case action == "config.xml" && f.config != "":
+		_, _ = w.Write([]byte(f.config))
 	case action == "config.xml":
 		_, _ = w.Write([]byte("<flow-definition><definition class=\"x\"><script>old</script></definition></flow-definition>"))
 	default:
@@ -99,6 +102,7 @@ func setupFakeJenkins(t *testing.T) (*fakeJenkins, *gojenkins.Jenkins, func(user
 	mount := func(h gin.HandlerFunc) gin.HandlerFunc {
 		return func(c *gin.Context) { c.Set(common.GIN_CTX_JENKINS_CACHE, jc); h(c) }
 	}
+	r.GET("/job/logs", mount(wsBaselineRealtimeLogs))
 	r.POST("/job/create", mount(createJenkinsJob))
 	r.POST("/job/update", mount(updateJenkinsJob))
 	r.POST("/job/lock", mount(toggleJenkinsJobDeleteLock))
@@ -265,5 +269,39 @@ func TestAgentLogTarget(t *testing.T) {
 	params := parseJenkinsXmlParams(xml)
 	if p := params[len(params)-1]; p.Type != "password" || p.DefaultValue != "" {
 		t.Errorf("密码默认值返回给了前端: %+v", p)
+	}
+}
+
+func TestLogsOnlyFromOwnCluster(t *testing.T) {
+	f, _, call := setupFakeJenkins(t)
+	f.jobs["tt/va"] = true
+	f.config = `<x><parameterDefinitions><hudson.model.ChoiceParameterDefinition><name>CLUSTER</name><choices class="java.util.Arrays$ArrayList"><a class="string-array"><string>test</string><string>dev</string></a></choices></hudson.model.ChoiceParameterDefinition>
+<hudson.model.StringParameterDefinition><name>NAMESPACE</name><defaultValue>prod</defaultValue></hudson.model.StringParameterDefinition></parameterDefinitions></x>`
+	if got := fmt.Sprint(jobClusters(f.config)); got != "[test dev test]" {
+		t.Error(got)
+	}
+	dev := addRole(t, "dev")
+	roleUser(t, "dan", dev)
+	models.Db.Create(&models.JenkinsJobPermission{RoleID: dev.ID, ProjectName: "tt", DeployEnv: "dev", AllowBuild: 2})
+	addJob(t, "va", "tt", "dev")
+	if err := models.Db.AutoMigrate(&models.K8sCluster{}); err != nil {
+		t.Fatal(err)
+	}
+	pods := func(user, cluster string) (int, string) {
+		return call(user, "GET", "/job/logs?view=pods&instanceId=1&jobName=va&folder=tt&clusterName="+cluster, "")
+	}
+	// 平台里没有登记集群，通过检查后会停在连接集群这一步
+	for _, x := range []struct {
+		user, cluster string
+		allow         bool
+	}{{"dan", "dev", true}, {"dan", "test", true}, {"dan", "prod", false}, {"dan", "de", false}, {"admin", "prod", true}} {
+		code, b := pods(x.user, x.cluster)
+		if x.allow != (code != 403 && strings.Contains(b, "连接集群")) {
+			t.Errorf("%+v 得到 %d %s", x, code, b)
+		}
+	}
+	f.broken = true
+	if code, b := pods("dan", "dev"); code != 403 {
+		t.Errorf("读不到配置时不应放行: %d %s", code, b)
 	}
 }

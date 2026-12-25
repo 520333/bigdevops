@@ -6,6 +6,7 @@ import (
 	"bigdevops/src/config"
 	"bigdevops/src/models"
 	"context"
+	"errors"
 	"path"
 	"regexp"
 	"slices"
@@ -181,26 +182,64 @@ func checkAgentLogAccess(c *gin.Context, user *models.SystemUser, superRole stri
 		return ""
 	}
 	jobName, folder := c.Query("jobName"), c.Query("folder")
-	const failed = "读取服务的 Jenkins 配置失败，无法确认主机是否属于该服务，请稍后重试"
+	configXML, err := loadJobConfig(c, instanceID, jobName, folder)
+	if err != nil {
+		return "读取服务的 Jenkins 配置失败，无法确认主机是否属于该服务，请稍后重试"
+	}
+	return checkAgentLogTarget(configXML, jobName, folder, runtimeType, hostIP, grpcPort, containerName)
+}
+
+func loadJobConfig(c *gin.Context, instanceID uint, jobName, folder string) (string, error) {
 	jcVal, ok := c.Get(common.GIN_CTX_JENKINS_CACHE)
 	if !ok {
-		return failed
+		return "", errors.New("Jenkins 连接还没有初始化")
 	}
 	client := jcVal.(*cache.JenkinsCache).GetJenkinsClientById(instanceID)
 	if client == nil {
-		return failed
+		return "", errors.New("Jenkins 实例连接失败")
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	job, err := getJenkinsJobHelper(ctx, client, jobName, folder)
 	if err != nil {
-		return failed
+		return "", err
 	}
-	configXML, err := job.GetConfig(ctx)
+	return job.GetConfig(ctx)
+}
+
+// checkClusterLogAccess K8s 日志只能看服务部署到的集群，以流水线的集群参数为准。返回拒绝原因，空表示允许
+func checkClusterLogAccess(c *gin.Context, user *models.SystemUser, superRole string, instanceID uint, clusterName string) string {
+	if models.IsUserSuperRole(user, superRole) {
+		return ""
+	}
+	jobName, folder := c.Query("jobName"), c.Query("folder")
+	configXML, err := loadJobConfig(c, instanceID, jobName, folder)
 	if err != nil {
-		return failed
+		return "读取服务的 Jenkins 配置失败，无法确认集群是否属于该服务，请稍后重试"
 	}
-	return checkAgentLogTarget(configXML, jobName, folder, runtimeType, hostIP, grpcPort, containerName)
+	if !slices.Contains(jobClusters(configXML), clusterName) {
+		return "集群 " + clusterName + " 不在服务 " + jobName + " 的流水线配置里，请检查流水线的 CLUSTER 参数"
+	}
+	return ""
+}
+
+// jobClusters 流水线集群参数（CLUSTER、目标集群等）里的全部可选值
+func jobClusters(configXML string) []string {
+	var clusters []string
+	for _, p := range parseJenkinsXmlParams(configXML) {
+		name := strings.ToLower(p.Name)
+		if !strings.Contains(name, "cluster") && !strings.Contains(name, "集群") {
+			continue
+		}
+		for _, value := range append(p.Choices, p.DefaultValue) {
+			for _, v := range strings.Split(value, ",") {
+				if v = strings.TrimSpace(v); v != "" {
+					clusters = append(clusters, v)
+				}
+			}
+		}
+	}
+	return clusters
 }
 
 // checkServicePodAccess 检查 Pod 是否属于该服务，返回拒绝原因，空字符串表示允许。

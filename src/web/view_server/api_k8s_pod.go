@@ -675,15 +675,24 @@ type TerminalMessage struct {
 }
 
 type TerminalSession struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
 	wsConn   *websocket.Conn
+	out      *wsTextWriter
 	sizeChan chan remotecommand.TerminalSize
 	pending  []byte // 一次没读完的输入，粘贴大段内容时会用到
+}
+
+// newTerminalSession 浏览器断开时会调用 cancel，结束容器里的会话
+func newTerminalSession(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) *TerminalSession {
+	return &TerminalSession{ctx: ctx, cancel: cancel, wsConn: conn, out: &wsTextWriter{conn: conn}, sizeChan: make(chan remotecommand.TerminalSize, 10)}
 }
 
 func (t *TerminalSession) Read(p []byte) (int, error) {
 	if len(t.pending) == 0 {
 		_, message, err := t.wsConn.ReadMessage()
 		if err != nil {
+			t.cancel()
 			return 0, err
 		}
 		t.pending = message
@@ -691,7 +700,10 @@ func (t *TerminalSession) Read(p []byte) (int, error) {
 		if err := json.Unmarshal(message, &msg); err == nil {
 			if msg.Op == "resize" && msg.Cols > 0 && msg.Rows > 0 {
 				t.pending = nil
-				t.sizeChan <- remotecommand.TerminalSize{Width: msg.Cols, Height: msg.Rows}
+				select {
+				case t.sizeChan <- remotecommand.TerminalSize{Width: msg.Cols, Height: msg.Rows}:
+				case <-t.ctx.Done():
+				}
 				return 0, nil
 			}
 			if msg.Op == "stdin" || msg.Op == "" {
@@ -705,19 +717,34 @@ func (t *TerminalSession) Read(p []byte) (int, error) {
 }
 
 func (t *TerminalSession) Write(p []byte) (int, error) {
-	err := t.wsConn.WriteMessage(websocket.TextMessage, p)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return t.out.Write(p)
 }
 
 func (t *TerminalSession) Next() *remotecommand.TerminalSize {
-	size, ok := <-t.sizeChan
-	if !ok || size.Width == 0 || size.Height == 0 {
+	select {
+	case size := <-t.sizeChan:
+		return &size
+	case <-t.ctx.Done():
 		return nil
 	}
-	return &size
+}
+
+// terminalScript 返回启动终端的脚本，shell 为空时优先用 bash。
+// exec 失败会让 sh 直接退出，后面的 || 不会执行，所以要先确认 Shell 存在；没有就用 /bin/sh
+func terminalScript(shell string) string {
+	const fallback = "exec /bin/sh"
+	script := "export TERM=xterm-256color; "
+	name := strings.ToLower(shell)
+	notice := ""
+	switch name {
+	case "sh":
+		return script + fallback
+	case "bash", "dash", "zsh":
+		notice = fmt.Sprintf("echo '容器里没有 %s，已改用 sh'; ", name)
+	default:
+		name = "bash"
+	}
+	return script + fmt.Sprintf(`for s in %[1]s /bin/%[1]s; do p=$(command -v "$s") && exec "$p"; done; `, name) + notice + fallback
 }
 
 // wsK8sPodExec 在线 Exec 终端 WebSocket 接口
@@ -740,13 +767,18 @@ func wsK8sPodExec(c *gin.Context) {
 	}
 	defer wsConn.Close()
 
-	kSet, _, dbCluster, err := getClusterClientsetHelper(c, clusterName)
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	go keepWsAlive(ctx, wsConn)
+
+	_, _, dbCluster, err := getClusterClientsetHelper(c, clusterName)
 	if err != nil {
 		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31m获取集群客户端失败: "+err.Error()+"\x1b[0m\r\n"))
 		return
 	}
 
-	restConfig, _, _, err := common.GenK8sClientSetByKubeconfigContent(dbCluster.KubeConfigContent, dbCluster.ActionTimeoutSeconds)
+	// 终端是长连接，不能带集群配置里的请求超时
+	restConfig, kSet, _, err := common.GenK8sClientSetByKubeconfigContent(dbCluster.KubeConfigContent, 0)
 	if err != nil {
 		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31m生成 RESTConfig 失败: "+err.Error()+"\x1b[0m\r\n"))
 		return
@@ -761,18 +793,7 @@ func wsK8sPodExec(c *gin.Context) {
 		}
 	}
 
-	shell := c.Query("shell")
-	cmdList := []string{"/bin/sh", "-c", "TERM=xterm-256color exec /bin/bash || exec /bin/sh || exec sh"}
-	switch strings.ToLower(shell) {
-	case "bash":
-		cmdList = []string{"/bin/sh", "-c", "TERM=xterm-256color exec /bin/bash || exec bash"}
-	case "sh":
-		cmdList = []string{"/bin/sh", "-c", "TERM=xterm-256color exec /bin/sh || exec sh"}
-	case "dash":
-		cmdList = []string{"/bin/sh", "-c", "TERM=xterm-256color exec /bin/dash || exec dash"}
-	case "zsh":
-		cmdList = []string{"/bin/sh", "-c", "TERM=xterm-256color exec /bin/zsh || exec zsh"}
-	}
+	cmdList := []string{"/bin/sh", "-c", terminalScript(c.Query("shell"))}
 
 	req := kSet.CoreV1().RESTClient().Post().
 		Resource("pods").
@@ -794,12 +815,9 @@ func wsK8sPodExec(c *gin.Context) {
 		return
 	}
 
-	session := &TerminalSession{
-		wsConn:   wsConn,
-		sizeChan: make(chan remotecommand.TerminalSize, 10),
-	}
-
-	err = exec.StreamWithContext(c.Request.Context(), remotecommand.StreamOptions{
+	session := newTerminalSession(ctx, cancel, wsConn)
+	start := time.Now()
+	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdin:             session,
 		Stdout:            session,
 		Stderr:            session,
@@ -809,6 +827,11 @@ func wsK8sPodExec(c *gin.Context) {
 	if err != nil {
 		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mTerminal 会话结束: "+err.Error()+"\x1b[0m\r\n"))
 	}
+	// 记录是哪一方结束的，方便排查断开的原因
+	sc.Logger.Info("Pod 终端会话结束", zap.String("cluster", clusterName), zap.String("namespace", namespace), zap.String("pod", name),
+		zap.String("user", c.GetString(common.GIN_CTX_JWT_USER_NAME)), zap.Duration("duration", time.Since(start)),
+		zap.Bool("browserClosed", ctx.Err() != nil), zap.Error(err))
+	_ = wsConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 }
 
 // wsK8sPodWatch 类似于 kubectl get pod -w 的实时 Watch WebSocket 接口
@@ -843,6 +866,7 @@ func wsK8sPodWatch(c *gin.Context) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go keepWsAlive(ctx, wsConn)
 
 	go func() {
 		for {
@@ -963,6 +987,7 @@ func wsK8sPodLogs(c *gin.Context) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go keepWsAlive(ctx, wsConn)
 
 	// 监听前端 WebSocket 关闭事件，实时释放 stream 连接
 	go func() {
@@ -983,6 +1008,7 @@ func wsK8sPodLogs(c *gin.Context) {
 	}
 	defer stream.Close()
 
+	out := &wsTextWriter{conn: wsConn}
 	buf := make([]byte, 2048)
 	for {
 		select {
@@ -991,7 +1017,7 @@ func wsK8sPodLogs(c *gin.Context) {
 		default:
 			n, err := stream.Read(buf)
 			if n > 0 {
-				err := wsConn.WriteMessage(websocket.TextMessage, buf[:n])
+				_, err := out.Write(buf[:n])
 				if err != nil {
 					return
 				}

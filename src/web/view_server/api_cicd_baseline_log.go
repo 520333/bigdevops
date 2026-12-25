@@ -60,6 +60,8 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go keepWsAlive(ctx, wsConn)
+	out := &wsTextWriter{conn: wsConn}
 
 	// 监听前端主动断开事件，及时释放底层连接与子进程
 	go func() {
@@ -149,7 +151,7 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 			}
 
 			if len(chunk.GetContent()) > 0 {
-				if err := wsConn.WriteMessage(websocket.TextMessage, chunk.GetContent()); err != nil {
+				if _, err := out.Write(chunk.GetContent()); err != nil {
 					return
 				}
 			}
@@ -163,6 +165,11 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 
 		if clusterName == "" || namespace == "" || podName == "" {
 			_ = wsConn.WriteMessage(websocket.TextMessage, []byte("[错误] K8s 模式下 clusterName、namespace 和 podName 不能为空\r\n"))
+			return
+		}
+
+		if reason := checkClusterLogAccess(c, user, sc.SuperRoleName, uint(instanceID), clusterName); reason != "" {
+			_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\x1b[31m[错误] "+reason+"\x1b[0m\r\n"))
 			return
 		}
 
@@ -231,7 +238,7 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 		for {
 			n, err := stream.Read(buf)
 			if n > 0 {
-				if wErr := wsConn.WriteMessage(websocket.TextMessage, buf[:n]); wErr != nil {
+				if _, wErr := out.Write(buf[:n]); wErr != nil {
 					return
 				}
 			}

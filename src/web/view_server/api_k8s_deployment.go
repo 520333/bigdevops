@@ -595,6 +595,7 @@ func wsK8sDeploymentWatch(c *gin.Context) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go keepWsAlive(ctx, wsConn)
 
 	go func() {
 		for {

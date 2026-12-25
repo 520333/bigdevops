@@ -41,6 +41,11 @@ func getBaselinePods(c *gin.Context) {
 		return
 	}
 
+	if reason := checkClusterLogAccess(c, user, sc.SuperRoleName, uint(instanceID), clusterName); reason != "" {
+		common.Req403WithMessage(reason, c)
+		return
+	}
+
 	kSet, _, dbCluster, err := getClusterClientsetHelper(c, clusterName)
 	if err != nil {
 		common.FailWithMessage("连接集群 "+clusterName+" 失败: "+err.Error(), c)
