@@ -169,7 +169,7 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 			return
 		}
 
-		// 若传入的 podName 是服务/Deployment 名称，自动按前缀或常见 label 匹配真实 Pod
+		// 若传入的 podName 是服务/Deployment 名称，查找它的 Pod
 		tCtx, tCancel := common.GenTimeoutContext(dbCluster.ActionTimeoutSeconds)
 		p, pErr := kSetStream.CoreV1().Pods(namespace).Get(tCtx, podName, metav1.GetOptions{})
 		tCancel()
@@ -179,29 +179,15 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 			podList, lErr := kSetStream.CoreV1().Pods(namespace).List(lCtx, metav1.ListOptions{})
 			lCancel()
 			if lErr == nil && podList != nil {
-				var fallbackPod *v1.Pod
-				for i := range podList.Items {
-					item := &podList.Items[i]
-					if item.Name != podName &&
-						!strings.HasPrefix(item.Name, podName+"-") &&
-						item.Labels["app"] != podName &&
-						item.Labels["app.kubernetes.io/name"] != podName {
-						continue
-					}
-					if item.Status.Phase == v1.PodRunning && item.DeletionTimestamp == nil {
-						p = item
-						break
-					}
-					if fallbackPod == nil {
-						fallbackPod = item
-					}
+				p = nil
+				if found, exact := findServicePods(podList.Items, podName); exact {
+					p = preferRunningPod(found)
 				}
 				if p == nil {
-					p = fallbackPod
+					_ = wsConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\x1b[31m[错误] 命名空间 %s 下没有找到 %s 的 Pod\x1b[0m\r\n", namespace, podName)))
+					return
 				}
-				if p != nil {
-					podName = p.Name
-				}
+				podName = p.Name
 			}
 		}
 

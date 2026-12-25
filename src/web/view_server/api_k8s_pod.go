@@ -288,6 +288,17 @@ func getK8sPodList(c *gin.Context) {
 		return
 	}
 
+	// 按服务查找，用于服务基线的实时日志
+	if service := strings.TrimSpace(c.Query("service")); service != "" {
+		found, exact := findServicePods(podList.Items, service)
+		items := make([]*OnePod, 0, len(found))
+		for _, p := range found {
+			items = append(items, podConvert(p))
+		}
+		common.OkWithDetailed(gin.H{"items": items, "total": len(items), "exact": exact}, "ok", c)
+		return
+	}
+
 	var items []*OnePod
 	for i := range podList.Items {
 		p := &podList.Items[i]
