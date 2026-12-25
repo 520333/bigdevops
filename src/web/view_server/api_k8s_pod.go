@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
+	utilexec "k8s.io/client-go/util/exec"
 )
 
 type OnePod struct {
@@ -747,6 +748,12 @@ func terminalScript(shell string) string {
 	return script + fmt.Sprintf(`for s in %[1]s /bin/%[1]s; do p=$(command -v "$s") && exec "$p"; done; `, name) + notice + fallback
 }
 
+// isShellExit 判断 Shell 是不是自己退出的。exit 会带上最后一条命令的退出码，不是 0 也属于正常结束
+func isShellExit(err error) bool {
+	var exitErr utilexec.CodeExitError
+	return errors.As(err, &exitErr)
+}
+
 // wsK8sPodExec 在线 Exec 终端 WebSocket 接口
 func wsK8sPodExec(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
@@ -824,7 +831,7 @@ func wsK8sPodExec(c *gin.Context) {
 		Tty:               true,
 		TerminalSizeQueue: session,
 	})
-	if err != nil {
+	if err != nil && !isShellExit(err) {
 		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mTerminal 会话结束: "+err.Error()+"\x1b[0m\r\n"))
 	}
 	// 记录是哪一方结束的，方便排查断开的原因

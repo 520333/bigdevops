@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"k8s.io/client-go/tools/remotecommand"
+	utilexec "k8s.io/client-go/util/exec"
 )
 
 func wsPair(t *testing.T, serve func(conn *websocket.Conn)) *websocket.Conn {
@@ -112,6 +113,15 @@ func TestTerminalStopsWhenBrowserLeaves(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Error("浏览器断开后终端没有结束")
+	}
+}
+
+func TestIsShellExit(t *testing.T) {
+	if !isShellExit(utilexec.CodeExitError{Err: io.EOF, Code: 130}) {
+		t.Error("exit 带非 0 退出码应算正常结束")
+	}
+	if isShellExit(io.ErrUnexpectedEOF) {
+		t.Error("连接中断不是正常结束")
 	}
 }
 
