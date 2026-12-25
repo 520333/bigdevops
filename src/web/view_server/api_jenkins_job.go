@@ -234,6 +234,10 @@ func SyncJenkinsJobsToDB(ctx context.Context, instanceId uint, client *gojenkins
 		return err
 	}
 	allJobs := getAllJobsRecursive(ctx, topJobs, "")
+	// 超时后取回的任务不完整，不能继续，否则会误删没取到的任务
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// 记录远端当前真实存在的所有 Job 唯一标识: "folder|jobName"
 	remoteKeys := make(map[string]bool)
 
@@ -367,8 +371,12 @@ func getJenkinsJobList(c *gin.Context) {
 	forceSync := (c.Query("sync") == "true" || c.Query("refresh") == "true") && isSuper
 
 	// 1. 如果请求显式要求同步且具备管理员权限，先从 Jenkins 远端拉取并同步
+	syncJobs := func(ctx context.Context) error { return SyncJenkinsJobsToDB(ctx, instanceId, client) }
 	if forceSync && client != nil {
-		_ = SyncJenkinsJobsToDB(c.Request.Context(), instanceId, client)
+		if err := jenkinsJobSync.start(instanceId, 0, syncJobs).wait(c.Request.Context()); err != nil {
+			common.ReqBadFailWithMessage(fmt.Sprintf("同步 Jenkins 任务失败: %v", err), c)
+			return
+		}
 	}
 
 	// 2. 从数据库提取条件结果 (严格应用角色行级物理隔离，无权限的作业在数据库层直接过滤无法看见)
@@ -378,13 +386,13 @@ func getJenkinsJobList(c *gin.Context) {
 		return
 	}
 
-	if len(dbJobs) == 0 && !forceSync && isSuper && client != nil {
-		_ = SyncJenkinsJobsToDB(c.Request.Context(), instanceId, client)
-		dbJobs, _ = models.GetJenkinsJobListByParamWithUser(&param, currentUser, sc.SuperRoleName)
-	} else if !forceSync && isSuper && client != nil {
-		go func(instId uint, cli *gojenkins.Jenkins) {
-			_ = SyncJenkinsJobsToDB(context.Background(), instId, cli)
-		}(instanceId, client)
+	// 打开列表时在后台自动同步；还没有数据时等同步完成再返回
+	if !forceSync && isSuper && client != nil {
+		call := jenkinsJobSync.start(instanceId, jenkinsJobSyncInterval, syncJobs)
+		if len(dbJobs) == 0 && call != nil {
+			_ = call.wait(c.Request.Context())
+			dbJobs, _ = models.GetJenkinsJobListByParamWithUser(&param, currentUser, sc.SuperRoleName)
+		}
 	}
 
 	for _, job := range dbJobs {

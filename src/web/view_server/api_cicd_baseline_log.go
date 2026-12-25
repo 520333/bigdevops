@@ -178,20 +178,26 @@ func wsBaselineRealtimeLogs(c *gin.Context) {
 			lCtx, lCancel := common.GenTimeoutContext(dbCluster.ActionTimeoutSeconds)
 			podList, lErr := kSetStream.CoreV1().Pods(namespace).List(lCtx, metav1.ListOptions{})
 			lCancel()
-			if lErr == nil && podList != nil {
-				p = nil
-				if found, exact := findServicePods(podList.Items, podName); exact {
-					p = preferRunningPod(found)
-				}
-				if p == nil {
-					_ = wsConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\x1b[31m[错误] 命名空间 %s 下没有找到 %s 的 Pod\x1b[0m\r\n", namespace, podName)))
-					return
-				}
-				podName = p.Name
+			if lErr != nil {
+				_ = wsConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\x1b[31m[错误] 查询 Pod 失败: %v\x1b[0m\r\n", lErr)))
+				return
 			}
+			p = nil
+			if found, exact := findServicePods(podList.Items, podName); exact {
+				p = preferRunningPod(found)
+			}
+			if p == nil {
+				_ = wsConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\x1b[31m[错误] 命名空间 %s 下没有找到 %s 的 Pod\x1b[0m\r\n", namespace, podName)))
+				return
+			}
+			podName = p.Name
+		}
+		if reason := checkServicePodAccess(user, sc.SuperRoleName, c.Query("jobName"), c.Query("folder"), p); reason != "" {
+			_ = wsConn.WriteMessage(websocket.TextMessage, []byte("\x1b[31m[错误] "+reason+"\x1b[0m\r\n"))
+			return
 		}
 
-		if containerName == "" && p != nil && len(p.Spec.Containers) > 0 {
+		if containerName == "" && len(p.Spec.Containers) > 0 {
 			containerName = p.Spec.Containers[0].Name
 		}
 

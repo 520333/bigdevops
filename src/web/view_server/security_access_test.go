@@ -167,6 +167,24 @@ func TestJenkinsJobAccess(t *testing.T) {
 	if r := checkBaselineLogAccess(user, "super", 1, "api", "shop", "bin", "/data/logs/api/api.log"); r != "" {
 		t.Error(r)
 	}
+	// K8s 日志只能看服务自己的 Pod
+	for _, x := range []struct {
+		workload, app string
+		want          bool
+	}{{"api", "", true}, {"api-v2", "", true}, {"backend", "api", true}, {"core", "", false}, {"core", "api", false}, {"kube-api", "", false}, {"apigw", "", false}, {"api-front", "api", false}} {
+		if x.workload == "api-front" {
+			if err := models.Db.Create(&models.JenkinsJob{InstanceID: 1, Name: "api-front", ProjectName: "shop"}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := testPod(x.workload+"-7d9c5b6f4-abcde", "ReplicaSet", x.workload+"-7d9c5b6f4", "7d9c5b6f4", x.app, "Running")
+		if r := checkServicePodAccess(user, "super", "api", "shop", &p); (r == "") != x.want {
+			t.Errorf("Pod %+v 得到 %q", x, r)
+		}
+		if r := checkServicePodAccess(root, "super", "api", "shop", &p); r != "" {
+			t.Errorf("超级管理员应能查看: %s", r)
+		}
+	}
 }
 
 func TestServiceLogPath(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	v1 "k8s.io/api/core/v1"
 )
 
 // canAccessJenkinsJob 判断用户能否查看或操作某个 Job。项目和环境以数据库记录为准，不信任请求里带的值。
@@ -136,6 +137,34 @@ func checkBaselineLogAccess(user *models.SystemUser, superRole string, instanceI
 	}
 	if !isServiceLogPath(logPath, job.LogPath, name) {
 		return "只能查看该服务自己的日志，其他路径请先在服务基线里配置日志路径"
+	}
+	return ""
+}
+
+// checkServicePodAccess 检查 Pod 是否属于该服务，返回拒绝原因，空字符串表示允许。
+// 只看集群里的真实 Pod，不信任请求里带的名称；服务本身的权限由 checkBaselineLogAccess 检查
+func checkServicePodAccess(user *models.SystemUser, superRole, jobName, folder string, p *v1.Pod) string {
+	if models.IsUserSuperRole(user, superRole) {
+		return ""
+	}
+	_, service, _ := parseFolderAndJobName(folder, jobName)
+	workload := podWorkloadName(p)
+	if service != "" && workload == service {
+		return ""
+	}
+	denied := "Pod " + p.Name + " 不属于服务 " + jobName + "，不能查看它的日志"
+	// Deployment 名称和服务名不一致时，允许 app 标签相同，或名称是"服务名-后缀"
+	if service == "" || (p.Labels["app"] != service && p.Labels["app.kubernetes.io/name"] != service &&
+		!strings.HasPrefix(workload, service+"-")) {
+		return denied
+	}
+	// 但它如果是另一个已登记的服务，就不能从这里查看
+	var count int64
+	if err := models.Db.Model(&models.JenkinsJob{}).Where("name = ?", workload).Count(&count).Error; err != nil {
+		return "查询服务权限失败，请稍后重试"
+	}
+	if count > 0 {
+		return denied
 	}
 	return ""
 }
