@@ -4,6 +4,7 @@ import (
 	"bigdevops/src/common"
 	"bigdevops/src/config"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -15,9 +16,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// 从 Jenkins 读取日志的超时时间，调用模型的超时另算
 const jenkinsAnalyzeTimeout = 30 * time.Second
 
-// analyzeJenkinsBuild 分析一次失败的构建，入口是 getJenkinsBuildLogs?view=analysis，
+// analyzeJenkinsBuild 用外部模型分析一次失败的构建，入口是 getJenkinsBuildLogs?view=analysis，
 // 能看日志的人就能分析，不需要单独授权
 func analyzeJenkinsBuild(c *gin.Context) {
 	client, instanceID, ok := getJenkinsClientFromCtx(c)
@@ -39,6 +41,11 @@ func analyzeJenkinsBuild(c *gin.Context) {
 	fail := func(msg string, err error) {
 		sc.Logger.Error("[Jenkins模块] 分析构建失败原因出错", zap.String("job", jobName), zap.Int64("build", buildNum), zap.Error(err))
 		common.ReqBadFailWithMessage(msg, c)
+	}
+	aiCfg, err := checkAIConfig(sc.AIC)
+	if err != nil {
+		failAI(fail, err)
+		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), jenkinsAnalyzeTimeout)
 	defer cancel()
@@ -66,9 +73,22 @@ func analyzeJenkinsBuild(c *gin.Context) {
 		fail("读取构建日志失败，请稍后重试", err)
 		return
 	}
-	res := analyzeBuildLog(lines, firstNo, failedJenkinsStage(ctx, client, build))
+	res, err := analyzeBuildLog(c.Request.Context(), aiCfg, lines, firstNo, failedJenkinsStage(ctx, client, build))
+	if err != nil {
+		failAI(fail, err)
+		return
+	}
 	res.BuildNumber, res.Result = buildNum, build.GetResult()
 	common.OkWithData(res, c)
+}
+
+func failAI(fail func(string, error), err error) {
+	msg := "AI 分析失败，请稍后重试"
+	var aiErr *aiError
+	if errors.As(err, &aiErr) {
+		msg = aiErr.msg
+	}
+	fail(msg, err)
 }
 
 // fetchBuildLogTail gojenkins 会把整份日志读进内存，这里边读边丢，只留末尾
