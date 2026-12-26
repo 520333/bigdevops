@@ -49,7 +49,8 @@ func GetJenkinsInstanceById(id uint) (*JenkinsInstance, error) {
 
 func GetJenkinsInstanceAll() ([]*JenkinsInstance, error) {
 	var objs []*JenkinsInstance
-	err := Db.Order("id desc").Find(&objs).Error
+	// 正序：新增的实例排在最后，页面默认选第一个，不会因为新增而改变
+	err := Db.Order("id").Find(&objs).Error
 	if err != nil {
 		return nil, err
 	}
