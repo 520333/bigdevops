@@ -103,7 +103,12 @@ func (obj *StreeNode) FillFrontResource() {
 func (obj *StreeNode) GetFullNodePath() error {
 	fatherTitles := []string{obj.Title}
 	node := obj
+	visited := map[uint]bool{obj.ID: true}
 	for node.Pid > 0 {
+		if visited[node.Pid] {
+			return fmt.Errorf("节点 %d 的上级关系成环", obj.ID)
+		}
+		visited[node.Pid] = true
 		father, err := GetStreeNodeById(int(node.Pid))
 		if err != nil {
 			return err
@@ -134,18 +139,27 @@ func (obj *StreeNode) GetFullNodePath() error {
 
 // GetAllLeafNodes 获取所有子孙节点（为了不改动其他地方的名字，方法名保持不变，但逻辑改为获取所有节点）
 func GetAllLeafNodes(pid int) (objs []*StreeNode, err error) {
+	return getDescendants(pid, map[uint]bool{uint(pid): true})
+}
+
+// getDescendants visited 记录已经走过的节点，父子关系成环时不会无限递归
+func getDescendants(pid int, visited map[uint]bool) (objs []*StreeNode, err error) {
 	children, err := GetStreeNodesByPId(pid)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, child := range children {
-		// 🌟 核心修复：无论它是目录还是叶子，先把自己装入结果集！
+		if visited[child.ID] {
+			continue
+		}
+		visited[child.ID] = true
+		// 无论它是目录还是叶子，先把自己装入结果集
 		objs = append(objs, child)
 
 		// 如果不是叶子，说明下面可能还有子节点，继续往下掏
 		if !child.IsLeaf {
-			leaves, err := GetAllLeafNodes(int(child.ID))
+			leaves, err := getDescendants(int(child.ID), visited)
 			if err != nil {
 				return nil, err
 			}
@@ -154,6 +168,85 @@ func GetAllLeafNodes(pid int) (objs []*StreeNode, err error) {
 	}
 
 	return objs, nil
+}
+
+// ClearProtected 清掉请求里不允许直接写入的关联数据。负责人用 ops_admin_users 传，资源走绑定接口
+func (obj *StreeNode) ClearProtected() {
+	obj.OpsAdmins = nil
+	obj.BindEcss = nil
+	obj.BindElbs = nil
+	obj.BindRds = nil
+	obj.BindDnss = nil
+}
+
+// CheckStreeNodeParent 检查能否把节点放到 pid 下，新建时 id 传 0
+func CheckStreeNodeParent(id, pid uint) error {
+	visited := map[uint]bool{}
+	for cur := pid; cur != 0; {
+		if cur == id {
+			return fmt.Errorf("不能把节点放到自己或自己的下级节点下")
+		}
+		if visited[cur] {
+			return fmt.Errorf("父节点的上级关系成环，请先修复")
+		}
+		visited[cur] = true
+		var node StreeNode
+		if err := Db.Select("id", "pid").Where("id = ?", cur).First(&node).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return fmt.Errorf("父节点不存在")
+			}
+			return fmt.Errorf("数据库错误%v", err)
+		}
+		cur = node.Pid
+	}
+	return nil
+}
+
+// CheckStreeNodeTitle 同一个父节点下不能重名，id 是要排除的节点自己
+func CheckStreeNodeTitle(id, pid uint, title string) error {
+	var count int64
+	if err := Db.Model(&StreeNode{}).Where("pid = ? AND title = ? AND id <> ?", pid, title, id).Count(&count).Error; err != nil {
+		return fmt.Errorf("数据库错误%v", err)
+	}
+	if count > 0 {
+		return fmt.Errorf("同一父节点下已存在同名节点：%s", title)
+	}
+	return nil
+}
+
+// DnsSources 各节点的域名来源：手动绑定了域名的节点只用绑定的，其余节点用自己的 ECS/ELB 反查
+func DnsSources(nodes []*StreeNode) (dnsIds []uint, ecsIds, elbIds []string) {
+	for _, node := range nodes {
+		if len(node.BindDnss) > 0 {
+			for _, dns := range node.BindDnss {
+				dnsIds = append(dnsIds, dns.ID)
+			}
+			continue
+		}
+		for _, ecs := range node.BindEcss {
+			if ecs.InstanceId != "" {
+				ecsIds = append(ecsIds, ecs.InstanceId)
+			}
+		}
+		for _, elb := range node.BindElbs {
+			if elb.LoadBalancerId != "" {
+				elbIds = append(elbIds, elb.LoadBalancerId)
+			}
+		}
+	}
+	return
+}
+
+// diskSizeRegexp 匹配 "d-1(100G)" 里的容量；旧版 Agent 只写了数字，如 "100"
+var diskSizeRegexp = regexp.MustCompile(`\((\d+)[^)]*\)$|^(\d+)$`)
+
+func diskSizeGB(disk string) int {
+	m := diskSizeRegexp.FindStringSubmatch(disk)
+	if m == nil {
+		return 0
+	}
+	size, _ := strconv.Atoi(m[1] + m[2])
+	return size
 }
 
 func (obj *StreeNode) GetBindEcsNum() (allNum int, err error) {
@@ -205,9 +298,6 @@ func (obj *StreeNode) BindEcsData() {
 	dirCount := 0
 	leafCount := 0
 
-	// 🌟 预编译正则表达式：匹配括号里的纯数字，例如 "(100G)" 或 "(100)" 提取出 "100"
-	diskRegexp := regexp.MustCompile(`\((\d+)[^)]*\)`)
-
 	for _, node := range allNodes {
 		// 🌟 核心修复：排除当前节点自身，分别统计目录和叶子
 		if node.ID != obj.ID {
@@ -230,17 +320,8 @@ func (obj *StreeNode) BindEcsData() {
 				groupByZoneId[ecsObj.ZoneId]++
 				obj.EcsCpuTotal += ecsObj.Cpu
 				obj.EcsMemoryTotal += (ecsObj.Memory + 512) / 1024
-				diskStr := fmt.Sprintf("%v", ecsObj.DiskIds)
-				matches := diskRegexp.FindAllStringSubmatch(diskStr, -1)
-				//obj.EcsDiskTotal += ecsObj.DiskIds
-				for _, match := range matches {
-					if len(match) > 1 {
-						// 将提取出的字符串数字（如 "100"）转为整型 int
-						size, err := strconv.Atoi(match[1])
-						if err == nil {
-							obj.EcsDiskTotal += size
-						}
-					}
+				for _, disk := range ecsObj.DiskIds {
+					obj.EcsDiskTotal += diskSizeGB(disk)
 				}
 				allResourceIdsMap[ecsObj.ID] = struct{}{}
 			}
@@ -450,50 +531,10 @@ func (obj *StreeNode) BindDnsData() {
 		allNodes = append(allNodes, childrens...)
 	}
 
-	// 优先检查是否有显式绑定的 DNS 记录
-	var directDnsList []*ResourceDns
-	for _, node := range allNodes {
-		if len(node.BindDnss) > 0 {
-			directDnsList = append(directDnsList, node.BindDnss...)
-		}
-	}
-
 	var dnsList []ResourceDns
-	if len(directDnsList) > 0 {
-		// 如果有显式绑定，严格按已绑定的记录统计（去重）
-		seenMap := make(map[uint]bool)
-		for _, d := range directDnsList {
-			if !seenMap[d.ID] {
-				seenMap[d.ID] = true
-				dnsList = append(dnsList, *d)
-			}
-		}
-	} else {
-		// 未手动绑定时，平滑兜底：提取所有关联的 ECS 和 ELB 的真实 ID 反查
-		var ecsInstanceIds []string
-		var elbInstanceIds []string
-
-		for _, node := range allNodes {
-			for _, ecs := range node.BindEcss {
-				if ecs.InstanceId != "" {
-					ecsInstanceIds = append(ecsInstanceIds, ecs.InstanceId)
-				}
-			}
-			for _, elb := range node.BindElbs {
-				if elb.LoadBalancerId != "" {
-					elbInstanceIds = append(elbInstanceIds, elb.LoadBalancerId)
-				}
-			}
-		}
-
-		// 如果没有任何底层资源，DNS 必然为 0
-		if len(ecsInstanceIds) == 0 && len(elbInstanceIds) == 0 {
-			obj.DnsNum = 0
-			return
-		}
-
-		// 去数据库里一次性查出关联的 DNS
-		Db.Where("ecs_instance_id IN ? OR associated_instance_id IN ?", ecsInstanceIds, elbInstanceIds).Find(&dnsList)
+	dnsIds, ecsIds, elbIds := DnsSources(allNodes)
+	if len(dnsIds) > 0 || len(ecsIds) > 0 || len(elbIds) > 0 {
+		Db.Where("id IN ? OR ecs_instance_id IN ? OR associated_instance_id IN ?", dnsIds, ecsIds, elbIds).Find(&dnsList)
 	}
 
 	obj.DnsNum = len(dnsList)

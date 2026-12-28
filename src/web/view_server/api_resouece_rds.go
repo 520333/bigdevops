@@ -67,6 +67,9 @@ func bindRdsToStreeNode(c *gin.Context) {
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
+	if !streeNodeWritable(dbNode, c) {
+		return
+	}
 
 	// 2. 遍历 Rds id 数组找到 Rds 对象并更新绑定关系
 	for _, ridStr := range reqBind.ResourceIds {
@@ -137,6 +140,9 @@ func unBindRdsToStreeNode(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Any("树节点", reqBind.NodeId), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+	if !streeNodeWritable(dbNode, c) {
 		return
 	}
 

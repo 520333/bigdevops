@@ -65,7 +65,7 @@ type EcsBuyWorkOrder struct {
 
 func (obj *ResourceEcs) GenHash() string {
 	h := md5.New()
-	hashStr := fmt.Sprintf("%d_%d_%s_%s_%s_%s_%s_%s_%s_%s",
+	hashStr := fmt.Sprintf("%d_%d_%s_%s_%s_%s_%s_%s_%s_%s_%s_%s",
 		obj.Cpu,
 		obj.Memory,
 		obj.Status,
@@ -76,6 +76,8 @@ func (obj *ResourceEcs) GenHash() string {
 		fmt.Sprintf("%v", obj.PrivateIpAddress),  // 加上内网IP
 		fmt.Sprintf("%v", obj.NetworkInterfaces),
 		fmt.Sprintf("%v", obj.DiskIds),
+		fmt.Sprintf("%v", obj.Tags),
+		hashTime(obj.ExpiredTime),
 	)
 	h.Write([]byte(hashStr))
 	//h.Write([]byte(strconv.Itoa(rh.Cpu)))
@@ -97,14 +99,24 @@ func (obj *ResourceEcs) CreateOne() error {
 }
 
 func (obj *ResourceEcs) UpdateOne() error {
-	//return Db.Updates(obj).Error
-	//return Db.Where("id = ?", obj.ID).Updates(obj).Error
-	//return Db.Where("instance_id = ?", obj.InstanceId).Updates(obj).Error
+	omit := []string{"id", "created_at"}
+	if obj.LastHeartbeatTime == nil {
+		omit = append(omit, "last_heartbeat_time") // 云同步的数据没有心跳，保留 Agent 上报的
+	}
 	return Db.Select("*").
-		Omit("id", "created_at").
+		Omit(omit...).
 		Where("instance_id = ?", obj.InstanceId).
 		Updates(obj).Error
 
+}
+
+// SaveById 按主键更新，用于 instance_id 本身有变化的情况
+func (obj *ResourceEcs) SaveById() error {
+	return Db.Model(&ResourceEcs{}).
+		Where("id = ?", obj.ID).
+		Select("*").
+		Omit("id", "created_at").
+		Updates(obj).Error
 }
 
 func (obj *ResourceEcs) UpdateBindNodes(nodes []*StreeNode) error {
@@ -114,7 +126,7 @@ func (obj *ResourceEcs) UpdateBindNodes(nodes []*StreeNode) error {
 }
 
 func GetResourceEcsAll() (re []*ResourceEcs, err error) {
-	err = Db.Find(&re).Preload("BindNodes").Error
+	err = Db.Preload("BindNodes").Find(&re).Error
 	return
 }
 
@@ -214,11 +226,14 @@ func GetResourceEcsBySnOrIP(sn string, ip string) (*ResourceEcs, error) {
 	return nil, gorm.ErrRecordNotFound
 }
 
+// AgentOfflineAfter 超过这个时间没有心跳就算离线。Agent 每 5 分钟上报一次，多留 1 分钟
+const AgentOfflineAfter = 6 * time.Minute
+
 func (obj *ResourceEcs) FillFrontAllData() {
 	// 针对自建/Agent上报机器(vendor == "self")动态计算实时在线/离线状态
 	// Agent端上报频率为 300 秒(5分钟)，给予定时缓冲 60 秒(共360秒/6分钟)，超过 6 分钟未收到心跳则判定为已停止/离线
 	if obj.Vendor == "self" {
-		if obj.LastHeartbeatTime != nil && time.Since(*obj.LastHeartbeatTime) <= 360*time.Second {
+		if obj.LastHeartbeatTime != nil && time.Since(*obj.LastHeartbeatTime) <= AgentOfflineAfter {
 			obj.Status = "Running"
 		} else {
 			obj.Status = "Stopped"

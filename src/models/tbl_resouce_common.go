@@ -39,3 +39,11 @@ func offlineSince(status string, updatedAt time.Time) *time.Time {
 func notOffline(statusColumn string) string {
 	return "(" + statusColumn + " IS NULL OR " + statusColumn + " <> '" + ResourceStatusOffline + "')"
 }
+
+// hashTime 参与变更判断的时间，只精确到秒，和数据库精度、时区无关
+func hashTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}

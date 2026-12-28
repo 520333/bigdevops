@@ -29,15 +29,8 @@ func getResourceEcsUnbindList(c *gin.Context) {
 		return
 	}
 
-	finnalList := []*models.ResourceEcs{}
-	for _, ecs := range allEcs {
-		ecs := ecs
-		if len(ecs.BindNodes) > 0 {
-			continue
-		}
-		finnalList = append(finnalList, ecs)
-	}
-	common.OkWithDetailed(finnalList, "ok", c)
+	// 与 ELB/RDS/DNS 一致返回全部，一台主机可以绑定多个节点。已绑定的由前端按 bind_nodes 标记和筛选
+	common.OkWithDetailed(allEcs, "ok", c)
 }
 
 // @Summary      绑定ECS主机到服务树节点
@@ -71,6 +64,9 @@ func bindEcsToStreeNode(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Any("树节点", reqBind.NodeId), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+	if !streeNodeWritable(dbNode, c) {
 		return
 	}
 	// 遍历 ecs id 数组找到ecs对象
@@ -142,6 +138,9 @@ func unBindEcsToStreeNode(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Any("树节点", reqBind.NodeId), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+	if !streeNodeWritable(dbNode, c) {
 		return
 	}
 	// 遍历 ecs id 数组找到ecs对象

@@ -239,6 +239,10 @@ func (cm *CronManager) RunSyncOneCloudRdsAli(alic *config.AliCloud, allRds *sync
 					}
 				} else {
 					cm.Sc.Logger.Warn("获取阿里云RDS网络信息失败", zap.String("id", item.DBInstanceId), zap.Error(err))
+					// 地址参与变更判断，查询失败时沿用本地的，避免被清空
+					if old, err := models.GetResourceRdsByInstanceId(item.DBInstanceId); err == nil {
+						host, port = old.Host, old.Port
+					}
 				}
 
 				// 将解析到的 host 和 port 传入转换函数

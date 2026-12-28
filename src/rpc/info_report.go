@@ -7,6 +7,7 @@ import (
 	"bigdevops/src/pbms"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -79,8 +80,9 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 			"os_type":             in.GetOsType(),
 			"os_name":             in.GetOsName(),
 		}
-		if in.GetDisk() > 0 {
-			updateFields["disk_ids"] = models.StringArray{fmt.Sprintf("%d", in.GetDisk())}
+		// 云平台的磁盘信息带磁盘 ID，更完整，只在没有时才用 Agent 的
+		if in.GetDisk() > 0 && strings.Join(dbEcs.DiskIds, "") == "" {
+			updateFields["disk_ids"] = agentDisk(in.GetDisk())
 		}
 
 		// 依据数据库自增主键 ID 安全更新，彻底杜绝 instance_id 差异导致的错位
@@ -94,6 +96,16 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 
 		resp.Status = "success"
 		resp.Msg = fmt.Sprintf("云厂商资产(%s)心跳与监控指标合并成功", dbEcs.Vendor)
+		return resp, nil
+	}
+
+	// SN 对不上、只是 IP 相同。原来的机器还在上报时，说明是两台机器用了同一个 IP，不能合并
+	if !isNewRecord && dbEcs.InstanceId != instanceId &&
+		dbEcs.LastHeartbeatTime != nil && now.Sub(*dbEcs.LastHeartbeatTime) <= models.AgentOfflineAfter {
+		s.SC.Logger.Warn("IP 已被另一台在线机器使用，本次不更新", zap.String("ip", agentIp),
+			zap.String("sn", instanceId), zap.String("existingSn", dbEcs.InstanceId))
+		resp.Status = "failed"
+		resp.Msg = fmt.Sprintf("IP %s 已被另一台在线机器(SN: %s)使用；如果是重装系统，原记录离线后会自动更新", agentIp, dbEcs.InstanceId)
 		return resp, nil
 	}
 
@@ -111,11 +123,8 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 	dbEcs.LastHeartbeatTime = &now
 	dbEcs.Status = "Running"
 
-	// 正确转换 int32 为 string
-	diskStr := fmt.Sprintf("%d", in.GetDisk())
-
 	// 初始化切片
-	dbEcs.DiskIds = models.StringArray{diskStr}
+	dbEcs.DiskIds = agentDisk(in.GetDisk())
 	dbEcs.PrivateIpAddress = models.StringArray{in.GetIp()}
 
 	if isNewRecord {
@@ -139,7 +148,7 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 		resp.Status = "success"
 		resp.Msg = "新增机器注册成功"
 	} else {
-		err = dbEcs.UpdateOne()
+		err = dbEcs.SaveById() // SN 可能变了，不能按 instance_id 更新
 		if err != nil {
 			s.SC.Logger.Error("更新实例信息失败", zap.Error(err))
 			resp.Status = "failed"
@@ -151,4 +160,9 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 	}
 
 	return resp, nil
+}
+
+// agentDisk Agent 只知道磁盘总容量，按云磁盘的 "ID(容量G)" 格式保存，页面和统计才能识别
+func agentDisk(gb int32) models.StringArray {
+	return models.StringArray{fmt.Sprintf("local(%dG)", gb)}
 }

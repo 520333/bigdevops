@@ -47,6 +47,12 @@ func fetchResourceByNode(c *gin.Context) {
 		offset = (currentPage - 1) * limit
 	}
 
+	// 不指定节点和类型时，在所有资源里搜索
+	if keyword := strings.TrimSpace(searchKeyword); nodeId == "" && resourceType == "" && keyword != "" {
+		searchResources(keyword, c)
+		return
+	}
+
 	if nodeId == "" || resourceType == "" {
 		common.FailWithMessage("nodeId or resourceType empty", c)
 		return
@@ -167,11 +173,15 @@ func fetchResourceByNode(c *gin.Context) {
 						continue
 					}
 				}
-				// 3. 状态过滤
+				// 3. 类型过滤
+				if searchType != "" && models.NormalizeLbType(obj.LoadBalancerType) != models.NormalizeLbType(searchType) {
+					continue
+				}
+				// 4. 状态过滤
 				if searchStatus != "" && strings.ToLower(obj.Status) != strings.ToLower(searchStatus) {
 					continue
 				}
-				// 4. 关键字过滤
+				// 5. 关键字过滤
 				if searchKeyword != "" {
 					lowerKeyword := strings.ToLower(searchKeyword)
 
@@ -282,45 +292,16 @@ func fetchResourceByNode(c *gin.Context) {
 		}
 		resp.Items = objs
 	case common.RESOURCE_TYPE_DNS:
-		// 1. 优先提取当前节点及所有子节点中显式绑定的 DNS ID
-		var boundDnsIds []uint
-		for _, node := range allNodes {
-			for _, dns := range node.BindDnss {
-				if dns.ID > 0 {
-					boundDnsIds = append(boundDnsIds, dns.ID)
-				}
-			}
+		// 有显式绑定的节点只取绑定的域名，其余节点通过各自的 ECS/ELB 反查
+		boundDnsIds, ecsInstanceIds, elbInstanceIds := models.DnsSources(allNodes)
+		if len(boundDnsIds) == 0 && len(ecsInstanceIds) == 0 && len(elbInstanceIds) == 0 {
+			resp.Total = 0
+			resp.Items = []interface{}{}
+			common.OkWithDetailed(resp, "ok", c)
+			return
 		}
-
-		query := models.Db.Model(&models.ResourceDns{})
-
-		if len(boundDnsIds) > 0 {
-			// 如果有显式绑定，严格按已绑定的 ID 列表查询（解决共享 ALB 混杂问题）
-			query = query.Where("id IN ?", boundDnsIds)
-		} else {
-			// 未显式绑定时，平滑兜底：通过关联的 ECS/ELB 反查
-			var ecsInstanceIds []string
-			var elbInstanceIds []string
-			for _, node := range allNodes {
-				for _, ecs := range node.BindEcss {
-					if ecs.InstanceId != "" {
-						ecsInstanceIds = append(ecsInstanceIds, ecs.InstanceId)
-					}
-				}
-				for _, elb := range node.BindElbs {
-					if elb.LoadBalancerId != "" {
-						elbInstanceIds = append(elbInstanceIds, elb.LoadBalancerId)
-					}
-				}
-			}
-			if len(ecsInstanceIds) == 0 && len(elbInstanceIds) == 0 {
-				resp.Total = 0
-				resp.Items = []interface{}{}
-				common.OkWithDetailed(resp, "ok", c)
-				return
-			}
-			query = query.Where("ecs_instance_id IN ? OR associated_instance_id IN ?", ecsInstanceIds, elbInstanceIds)
-		}
+		query := models.Db.Model(&models.ResourceDns{}).
+			Where("id IN ? OR ecs_instance_id IN ? OR associated_instance_id IN ?", boundDnsIds, ecsInstanceIds, elbInstanceIds)
 
 		// 4. 处理前端表单过滤
 		if searchVendor != "" {

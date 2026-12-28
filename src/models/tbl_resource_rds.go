@@ -41,12 +41,16 @@ func (obj *ResourceRds) GenHash() string {
 	h := md5.New()
 
 	// Corrected format string and simplified array formatting
-	hashStr := fmt.Sprintf("%s_%s_%s_%s_%s",
+	hashStr := fmt.Sprintf("%s_%s_%s_%s_%s_%s_%s_%d_%s",
 		obj.Vendor,
 		obj.DBInstanceId,
 		obj.DBInstanceClass,
 		obj.EngineVersion,
 		obj.DBInstanceStatus,
+		obj.Name,
+		obj.Host,
+		obj.Port,
+		hashTime(obj.ExpiredTime),
 	)
 
 	h.Write([]byte(hashStr))

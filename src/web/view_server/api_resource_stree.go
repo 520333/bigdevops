@@ -130,7 +130,8 @@ func getStreeNodeSelect(c *gin.Context) {
 		path := node.Title
 		currPid := node.Pid
 
-		for currPid != 0 {
+		// 层数不会超过节点总数，超过说明父子关系成环
+		for depth := 0; currPid != 0 && depth < len(streeNodes); depth++ {
 			parentNode, exists := nodeMap[currPid]
 			if !exists {
 				break
@@ -174,7 +175,9 @@ func streeNodeOpsAdminPermissionCheck(node *models.StreeNode, c *gin.Context) (b
 
 	pass := false
 
-	for node != nil {
+	visited := map[uint]bool{}
+	for node != nil && !visited[node.ID] {
+		visited[node.ID] = true
 
 		for _, user := range node.OpsAdmins {
 			user := user
@@ -197,6 +200,18 @@ func streeNodeOpsAdminPermissionCheck(node *models.StreeNode, c *gin.Context) (b
 		zap.Any("节点", node))
 	return pass, nil
 
+}
+
+// streeNodeWritable 当前用户能否修改该节点：超级管理员，或该节点及其上级节点的运维负责人。不能时已写好响应
+func streeNodeWritable(node *models.StreeNode, c *gin.Context) bool {
+	pass, err := streeNodeOpsAdminPermissionCheck(node, c)
+	if err != nil {
+		return false // 校验方法里已经写了响应
+	}
+	if !pass {
+		common.Req403WithMessage("服务树节点权限校验未通过", c)
+	}
+	return pass
 }
 
 // @Summary      创建服务树节点
@@ -227,16 +242,23 @@ func createStreeNode(c *gin.Context) {
 		}
 	}
 
-	// 校验权限
-	pass, err := streeNodeOpsAdminPermissionCheck(&reqNode, c)
-	if err != nil {
-		sc.Logger.Error("校验服务树节点权限校验失败", zap.Any("StreeNode", reqNode), zap.Error(err))
-		common.FailWithMessage(err.Error(), c)
+	reqNode.ClearProtected()
+	reqNode.ID = 0
+	reqNode.Title = strings.TrimSpace(reqNode.Title)
+	if reqNode.Title == "" {
+		common.FailWithMessage("节点名称不能为空", c)
 		return
 	}
-	if !pass {
-		sc.Logger.Error("校验服务树节点权限校验失败未通过", zap.Any("StreeNode", reqNode), zap.Error(err))
-		common.Req403WithMessage("服务树节点权限校验未通过", c)
+
+	// 校验权限：新节点自己还没有负责人，只看上级节点
+	if !streeNodeWritable(&reqNode, c) {
+		return
+	}
+	if err = models.CheckStreeNodeParent(0, reqNode.Pid); err == nil {
+		err = models.CheckStreeNodeTitle(0, reqNode.Pid, reqNode.Title)
+	}
+	if err != nil {
+		common.FailWithMessage(err.Error(), c)
 		return
 	}
 
@@ -440,11 +462,41 @@ func updateStreeNode(c *gin.Context) {
 		}
 	}
 
-	_, err = models.GetStreeNodeById(int(reqNode.ID))
+	dbNode, err := models.GetStreeNodeById(int(reqNode.ID))
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Any("树节点", reqNode), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
+	}
+	if !streeNodeWritable(dbNode, c) {
+		return
+	}
+
+	// 没有传的字段保持不变
+	reqNode.ClearProtected()
+	if reqNode.Title = strings.TrimSpace(reqNode.Title); reqNode.Title == "" {
+		reqNode.Title = dbNode.Title
+	}
+	if reqNode.Pid == 0 {
+		reqNode.Pid = dbNode.Pid
+	}
+	moved := reqNode.Pid != dbNode.Pid
+	if moved {
+		if err = models.CheckStreeNodeParent(dbNode.ID, reqNode.Pid); err != nil {
+			common.FailWithMessage(err.Error(), c)
+			return
+		}
+		// 移动到别的节点下，也要有目标节点的权限
+		if !streeNodeWritable(&models.StreeNode{Pid: reqNode.Pid}, c) {
+			return
+		}
+	}
+	// 历史数据里已有重名，名称和位置都没变时不拦截
+	if moved || reqNode.Title != dbNode.Title {
+		if err = models.CheckStreeNodeTitle(dbNode.ID, reqNode.Pid, reqNode.Title); err != nil {
+			common.FailWithMessage(err.Error(), c)
+			return
+		}
 	}
 
 	users := make([]*models.SystemUser, 0)
@@ -638,11 +690,9 @@ func getDnsBlackboxTargets(c *gin.Context) {
 		NodeTitle string
 	}
 	var dnsItems []DnsWithNode
-	hasDirectBinding := false
 
 	for _, node := range leafNodes {
 		if len(node.BindDnss) > 0 {
-			hasDirectBinding = true
 			for _, d := range node.BindDnss {
 				if d.Type == "A" || d.Type == "CNAME" {
 					dnsItems = append(dnsItems, DnsWithNode{
@@ -654,29 +704,25 @@ func getDnsBlackboxTargets(c *gin.Context) {
 		}
 	}
 
-	// 4. 若节点没有显式绑定任何域名，平滑兜底：基于绑定的 ECS / ELB 资产反查
-	if !hasDirectBinding {
-		var ecsInstanceIds []string
-		var elbInstanceIds []string
+	// 4. 没有显式绑定域名的节点，各自基于绑定的 ECS / ELB 资产反查，不受其他节点影响
+	_, ecsInstanceIds, elbInstanceIds := models.DnsSources(leafNodes)
+	if len(ecsInstanceIds) > 0 || len(elbInstanceIds) > 0 {
 		nodeIdToTitleMap := make(map[string]string)
 		for _, node := range leafNodes {
+			if len(node.BindDnss) > 0 {
+				continue
+			}
 			nodeTitle := node.Title
 			for _, ecs := range node.BindEcss {
 				if ecs.InstanceId != "" {
-					ecsInstanceIds = append(ecsInstanceIds, ecs.InstanceId)
 					nodeIdToTitleMap[ecs.InstanceId] = nodeTitle
 				}
 			}
 			for _, elb := range node.BindElbs {
 				if elb.LoadBalancerId != "" {
-					elbInstanceIds = append(elbInstanceIds, elb.LoadBalancerId)
 					nodeIdToTitleMap[elb.LoadBalancerId] = nodeTitle
 				}
 			}
-		}
-		if len(ecsInstanceIds) == 0 && len(elbInstanceIds) == 0 {
-			c.JSON(200, []*targetgroup.Group{})
-			return
 		}
 		var fallbackDnsList []models.ResourceDns
 		err = models.Db.Model(&models.ResourceDns{}).

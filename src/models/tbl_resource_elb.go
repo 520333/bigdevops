@@ -177,3 +177,16 @@ func (obj *ResourceElb) CloudInfo() ResourceCommon {
 	}
 	return info
 }
+
+// NormalizeLbType 统一各云厂商的负载均衡类型名，AWS 用的是 application/network
+func NormalizeLbType(t string) string {
+	switch t = strings.ToLower(t); t {
+	case "application":
+		return "alb"
+	case "network":
+		return "nlb"
+	case "classic":
+		return "clb"
+	}
+	return t
+}

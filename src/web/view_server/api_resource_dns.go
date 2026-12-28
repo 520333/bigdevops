@@ -64,6 +64,9 @@ func bindDnsToStreeNode(c *gin.Context) {
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
+	if !streeNodeWritable(dbNode, c) {
+		return
+	}
 	// 遍历 DNS id 数组找到 DNS 对象并绑定
 	for _, ridStr := range reqBind.ResourceIds {
 		rid, _ := strconv.Atoi(ridStr)
@@ -127,6 +130,9 @@ func unBindDnsToStreeNode(c *gin.Context) {
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Any("树节点", reqBind.NodeId), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
+		return
+	}
+	if !streeNodeWritable(dbNode, c) {
 		return
 	}
 	for _, ridStr := range reqBind.ResourceIds {
