@@ -14,6 +14,13 @@ import (
 // resourceSearchLimit 每类资源最多返回多少条
 const resourceSearchLimit = 20
 
+// 关键字匹配的字段
+var (
+	ecsKeywordColumns = []string{"instance_name", "host_name", "instance_id", "private_ip_address", "public_ip_addresses"}
+	elbKeywordColumns = []string{"load_balancer_name", "load_balancer_id", "dns_name", "public_ip_addresses"}
+	rdsKeywordColumns = []string{"name", "db_instance_id", "host"}
+)
+
 // resourceHit 全局搜索的一条结果。Keyword 用于在节点的资源列表里定位到它
 type resourceHit struct {
 	Type    string `json:"type"`
@@ -41,6 +48,17 @@ func likeAny(keyword string, columns ...string) *gorm.DB {
 	return q
 }
 
+// dnsKeyword 主机记录和主域名分两列存，搜完整域名时在每个点的位置拆开匹配
+func dnsKeyword(keyword string) *gorm.DB {
+	q := likeAny(keyword, "domain", "name", "value")
+	for i, r := range keyword {
+		if r == '.' {
+			q = q.Or("name LIKE ? ESCAPE '!' AND domain LIKE ? ESCAPE '!'", "%"+escapeLike(keyword[:i]), escapeLike(keyword[i+1:])+"%")
+		}
+	}
+	return q
+}
+
 func escapeLike(s string) string {
 	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
 }
@@ -64,7 +82,7 @@ func findResources(keyword string) ([]resourceHit, error) {
 	}
 
 	var ecsList []*models.ResourceEcs
-	if err := find(likeAny(keyword, "instance_name", "host_name", "instance_id", "private_ip_address", "public_ip_addresses"), &ecsList); err != nil {
+	if err := find(likeAny(keyword, ecsKeywordColumns...), &ecsList); err != nil {
 		return nil, err
 	}
 	for _, o := range ecsList {
@@ -73,7 +91,7 @@ func findResources(keyword string) ([]resourceHit, error) {
 	}
 
 	var elbList []*models.ResourceElb
-	if err := find(likeAny(keyword, "load_balancer_name", "load_balancer_id", "dns_name", "public_ip_addresses"), &elbList); err != nil {
+	if err := find(likeAny(keyword, elbKeywordColumns...), &elbList); err != nil {
 		return nil, err
 	}
 	for _, o := range elbList {
@@ -81,22 +99,15 @@ func findResources(keyword string) ([]resourceHit, error) {
 	}
 
 	var rdsList []*models.ResourceRds
-	if err := find(likeAny(keyword, "name", "db_instance_id", "host"), &rdsList); err != nil {
+	if err := find(likeAny(keyword, rdsKeywordColumns...), &rdsList); err != nil {
 		return nil, err
 	}
 	for _, o := range rdsList {
 		hits = append(hits, resourceHit{common.RESOURCE_TYPE_RDS, firstNonEmpty(o.Name, o.DBInstanceId), o.Host, o.DBInstanceId, nodeIds(o.BindNodes)})
 	}
 
-	// 主机记录和主域名分两列存，搜完整域名时在每个点的位置拆开匹配
-	where := likeAny(keyword, "domain", "name", "value")
-	for i, r := range keyword {
-		if r == '.' {
-			where = where.Or("name LIKE ? ESCAPE '!' AND domain LIKE ? ESCAPE '!'", "%"+escapeLike(keyword[:i]), escapeLike(keyword[i+1:])+"%")
-		}
-	}
 	var dnsList []*models.ResourceDns
-	if err := find(where, &dnsList); err != nil {
+	if err := find(dnsKeyword(keyword), &dnsList); err != nil {
 		return nil, err
 	}
 	for _, o := range dnsList {

@@ -89,12 +89,6 @@ func GetResourceRdsAll() (re []*ResourceRds, err error) {
 	return
 }
 
-func GetResourceRdsByIdsWithLimitOffset(ids []int, limit, offset int) (objs []*ResourceRds, err error) {
-	err = Db.Where("id in ?", ids).Limit(limit).Offset(offset).Find(&objs).Error
-	return
-
-}
-
 func GetResourceRdsById(id string) (*ResourceRds, error) {
 	var dbResourceRds ResourceRds
 

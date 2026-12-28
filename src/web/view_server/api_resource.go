@@ -4,13 +4,14 @@ import (
 	"bigdevops/src/common"
 	"bigdevops/src/config"
 	"bigdevops/src/models"
-	"sort"
+
 	"strings"
 
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 type ResponseResourceCommon struct {
@@ -42,6 +43,9 @@ func fetchResourceByNode(c *gin.Context) {
 
 	offset := 0
 	limit := 0
+	if pageSize <= 0 {
+		pageSize = 10
+	}
 	limit = pageSize
 	if currentPage > 1 {
 		offset = (currentPage - 1) * limit
@@ -58,287 +62,85 @@ func fetchResourceByNode(c *gin.Context) {
 		return
 	}
 
-	var allNodes []*models.StreeNode
-	inVar, _ := strconv.Atoi(nodeId)
-	dbNode, err := models.GetStreeNodeById(inVar)
+	id, _ := strconv.Atoi(nodeId)
+	nodeIds, err := models.GetSubtreeNodeIds(uint(id))
 	if err != nil {
-		sc.Logger.Error("根据id找子节点错误", zap.Any("树节点", nodeId), zap.Error(err))
+		sc.Logger.Error("获取下级节点错误", zap.String("树节点", nodeId), zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
 
-	//childrens, err := models.GetStreeNodesByPId(inVar)
-	childrens, err := models.GetAllLeafNodes(inVar)
-	if err != nil {
-		sc.Logger.Error("根据pid找子节点错误", zap.Any("树节点", nodeId), zap.Error(err))
-		common.FailWithMessage(err.Error(), c)
-		return
-	}
-
-	if dbNode != nil {
-		allNodes = append(allNodes, dbNode)
-	}
-	allNodes = append(allNodes, childrens...)
-	var objs interface{}
-	var allResourceIds []int
-	allResourceIdsMap := map[uint]struct{}{}
-	resp := ResponseResourceCommon{}
-
-	switch resourceType {
-	case common.RESOURCE_TYPE_ECS:
-		for _, node := range allNodes {
-			node := node
-			for _, obj := range node.BindEcss {
-				obj := obj
-				obj.FillFrontAllData()
-				// 1. 厂商过滤
-				if searchVendor != "" && obj.Vendor != searchVendor {
-					continue
-				}
-				if searchAccount != "" {
-					if !strings.Contains(strings.ToLower(obj.AccountName), strings.ToLower(searchAccount)) {
-						continue
-					}
-				}
-				// 2. 状态过滤
-				if searchStatus != "" && strings.ToLower(obj.Status) != strings.ToLower(searchStatus) {
-					continue
-				}
-				// 3. 关键字过滤
-				if searchKeyword != "" {
-					lowerKeyword := strings.ToLower(searchKeyword)
-
-					matchInstanceName := strings.Contains(strings.ToLower(obj.InstanceName), lowerKeyword)
-					matchHost := strings.Contains(strings.ToLower(obj.HostName), lowerKeyword)
-					matchInstId := strings.Contains(strings.ToLower(obj.InstanceId), lowerKeyword)
-
-					// 🌟 新增：检查私网 IP 数组
-					matchPrivateIp := false
-					for _, ip := range obj.PrivateIpAddress {
-						if strings.Contains(strings.ToLower(ip), lowerKeyword) {
-							matchPrivateIp = true
-							break
-						}
-					}
-
-					// 🌟 新增：检查公网 IP 数组
-					matchPublicIp := false
-					for _, ip := range obj.PublicIpAddresses {
-						if strings.Contains(strings.ToLower(ip), lowerKeyword) {
-							matchPublicIp = true
-							break
-						}
-					}
-
-					// 如果这 5 个字段都没有包含这个关键字，才跳过这台机器
-					if !matchInstanceName && !matchHost && !matchInstId && !matchPrivateIp && !matchPublicIp {
-						continue
-					}
-				}
-				allResourceIdsMap[obj.ID] = struct{}{}
-			}
-		}
-		for id := range allResourceIdsMap {
-			allResourceIds = append(allResourceIds, int(id))
-		}
-		sort.Ints(allResourceIds)
-		resp.Total = len(allResourceIds)
-		// 如果过滤后没有任何数据，直接返回，不查数据库
-		if resp.Total == 0 {
-			resp.Items = []interface{}{}
-			common.OkWithDetailed(resp, "ok", c)
-			return
-		}
-		objs, err = models.GetResourceEcsByIdsWithLimitOffset(allResourceIds, limit, offset)
-
-		if err != nil {
-			sc.Logger.Error("根据id limit offset 出错", zap.Any("树节点", nodeId), zap.Error(err))
-			common.FailWithMessage(err.Error(), c)
-			return
-		}
-		resp.Items = objs
-	case common.RESOURCE_TYPE_ELB:
-		for _, node := range allNodes {
-			node := node
-			// 遍历当前节点绑定的所有 ELB
-			for _, obj := range node.BindElbs {
-				obj := obj
-				// 1. 厂商过滤
-				if searchVendor != "" && obj.Vendor != searchVendor {
-					continue
-				}
-				// 2. 账号过滤
-				if searchAccount != "" {
-					if !strings.Contains(strings.ToLower(obj.AccountName), strings.ToLower(searchAccount)) {
-						continue
-					}
-				}
-				// 3. 类型过滤
-				if searchType != "" && models.NormalizeLbType(obj.LoadBalancerType) != models.NormalizeLbType(searchType) {
-					continue
-				}
-				// 4. 状态过滤
-				if searchStatus != "" && strings.ToLower(obj.Status) != strings.ToLower(searchStatus) {
-					continue
-				}
-				// 5. 关键字过滤
-				if searchKeyword != "" {
-					lowerKeyword := strings.ToLower(searchKeyword)
-
-					matchName := strings.Contains(strings.ToLower(obj.LoadBalancerName), lowerKeyword)
-					matchId := strings.Contains(strings.ToLower(obj.LoadBalancerId), lowerKeyword)
-					matchDNS := strings.Contains(strings.ToLower(obj.DNSName), lowerKeyword)
-
-					matchPublicIp := false
-					for _, ip := range obj.PublicIpAddresses {
-						if strings.Contains(strings.ToLower(ip), lowerKeyword) {
-							matchPublicIp = true
-							break
-						}
-					}
-
-					if !matchName && !matchId && !matchDNS && !matchPublicIp {
-						continue
-					}
-				}
-
-				// 🌟 核心：使用 map 去重！因为一个 ELB 可能同时绑定在子节点和父节点上
-				allResourceIdsMap[obj.ID] = struct{}{}
-			}
-		}
-
-		// 将 map 中的 ID 转回 slice
-		for id := range allResourceIdsMap {
-			allResourceIds = append(allResourceIds, int(id))
-		}
-		// 排序保证每次请求列表顺序稳定
-		sort.Ints(allResourceIds)
-		resp.Total = len(allResourceIds)
-
-		// 如果这个节点（以及子节点）下没有任何符合条件的 ELB，直接返回空数组
-		if resp.Total == 0 {
-			resp.Items = []interface{}{}
-			common.OkWithDetailed(resp, "ok", c)
-			return
-		}
-
-		// 最终：调用已有的方法，传入【所有相关 ELB 的 ID 集合】去查数据库并分页
-		objs, err = models.GetResourceLbByIdsWithLimitOffset(allResourceIds, limit, offset)
-
-		if err != nil {
-			sc.Logger.Error("根据id limit offset 出错", zap.Any("树节点", nodeId), zap.Error(err))
-			common.FailWithMessage(err.Error(), c)
-			return
-		}
-		resp.Items = objs
-	case common.RESOURCE_TYPE_RDS:
-		for _, node := range allNodes {
-			node := node
-			for _, obj := range node.BindRds {
-				obj := obj
-				// 1. 厂商过滤
-				if searchVendor != "" && obj.Vendor != searchVendor {
-					continue
-				}
-				// 2. 账号过滤
-				if searchAccount != "" {
-					if !strings.Contains(strings.ToLower(obj.AccountName), strings.ToLower(searchAccount)) {
-						continue
-					}
-				}
-				// 3. 状态过滤
-				if searchStatus != "" && strings.ToLower(obj.DBInstanceStatus) != strings.ToLower(searchStatus) {
-					continue
-				}
-				// 4. 关键字过滤
-				if searchKeyword != "" {
-					lowerKeyword := strings.ToLower(searchKeyword)
-
-					matchName := strings.Contains(strings.ToLower(obj.Name), lowerKeyword)
-					matchId := strings.Contains(strings.ToLower(obj.DBInstanceId), lowerKeyword)
-					matchHost := strings.Contains(strings.ToLower(obj.Host), lowerKeyword)
-
-					if !matchName && !matchId && !matchHost {
-						continue
-					}
-				}
-
-				// 5. 核心：使用 map 去重，防止同一个实例挂在父子节点被重复统计
-				allResourceIdsMap[obj.ID] = struct{}{}
-			}
-		}
-
-		for id := range allResourceIdsMap {
-			allResourceIds = append(allResourceIds, int(id))
-		}
-
-		sort.Ints(allResourceIds)
-		resp.Total = len(allResourceIds)
-
-		// 如果没有符合条件的数据，直接返回
-		if resp.Total == 0 {
-			resp.Items = []interface{}{}
-			common.OkWithDetailed(resp, "ok", c)
-			return
-		}
-
-		// 调用数据库方法获取详情并分页
-		objs, err = models.GetResourceRdsByIdsWithLimitOffset(allResourceIds, limit, offset)
-
-		if err != nil {
-			sc.Logger.Error("根据id limit offset 查询RDS出错", zap.Any("树节点", nodeId), zap.Error(err))
-			common.FailWithMessage(err.Error(), c)
-			return
-		}
-		resp.Items = objs
-	case common.RESOURCE_TYPE_DNS:
-		// 有显式绑定的节点只取绑定的域名，其余节点通过各自的 ECS/ELB 反查
-		boundDnsIds, ecsInstanceIds, elbInstanceIds := models.DnsSources(allNodes)
-		if len(boundDnsIds) == 0 && len(ecsInstanceIds) == 0 && len(elbInstanceIds) == 0 {
-			resp.Total = 0
-			resp.Items = []interface{}{}
-			common.OkWithDetailed(resp, "ok", c)
-			return
-		}
-		query := models.Db.Model(&models.ResourceDns{}).
-			Where("id IN ? OR ecs_instance_id IN ? OR associated_instance_id IN ?", boundDnsIds, ecsInstanceIds, elbInstanceIds)
-
-		// 4. 处理前端表单过滤
+	// 筛选和分页都在数据库里做
+	filter := func(q *gorm.DB, statusColumn string, keywordColumns ...string) *gorm.DB {
 		if searchVendor != "" {
-			query = query.Where("vendor = ?", searchVendor)
+			q = q.Where("vendor = ?", searchVendor)
 		}
-		if searchType != "" {
-			query = query.Where("type = ?", searchType)
+		if searchAccount != "" {
+			q = q.Where(likeAny(searchAccount, "account_name"))
+		}
+		if searchStatus != "" && statusColumn != "" {
+			q = q.Where("LOWER("+statusColumn+") = ?", strings.ToLower(searchStatus))
 		}
 		if searchKeyword != "" {
-			kw := "%" + searchKeyword + "%"
-			query = query.Where("domain LIKE ? OR name LIKE ? OR value LIKE ?", kw, kw, kw)
+			q = q.Where(likeAny(searchKeyword, keywordColumns...))
 		}
+		return q
+	}
 
-		// 5. 统计过滤后的总数
-		var total int64
-		if err := query.Count(&total).Error; err != nil {
-			sc.Logger.Error("查询 DNS 总数出错", zap.Error(err))
-			common.FailWithMessage(err.Error(), c)
-			return
+	var resp ResponseResourceCommon
+	switch resourceType {
+	case common.RESOURCE_TYPE_ECS:
+		q := filter(models.EcsOfNodes(nodeIds), "", ecsKeywordColumns...)
+		if searchStatus != "" {
+			q = models.EcsStatusIs(q, searchStatus)
 		}
-		resp.Total = int(total)
-
-		if total == 0 {
-			resp.Items = []interface{}{}
-			common.OkWithDetailed(resp, "ok", c)
-			return
+		var list []*models.ResourceEcs
+		resp, err = pageResources(q, "id", offset, limit, &list)
+		for _, ecs := range list {
+			ecs.FillFrontAllData()
 		}
-
-		// 6. 分页获取数据
-		var dnsList []models.ResourceDns
-		if err := query.Order("updated_at desc").Offset(offset).Limit(limit).Find(&dnsList).Error; err != nil {
-			sc.Logger.Error("查询 DNS 列表出错", zap.Error(err))
-			common.FailWithMessage(err.Error(), c)
-			return
+	case common.RESOURCE_TYPE_ELB:
+		q := filter(models.ElbOfNodes(nodeIds), "status", elbKeywordColumns...)
+		if searchType != "" {
+			q = q.Where("LOWER(load_balancer_type) IN ?", models.LbTypeAliases(searchType))
 		}
-
-		resp.Items = dnsList
+		resp, err = pageResources(q, "id", offset, limit, &[]*models.ResourceElb{})
+	case common.RESOURCE_TYPE_RDS:
+		q := filter(models.RdsOfNodes(nodeIds), "db_instance_status", rdsKeywordColumns...)
+		resp, err = pageResources(q, "id", offset, limit, &[]*models.ResourceRds{})
+	case common.RESOURCE_TYPE_DNS:
+		var q *gorm.DB
+		if q, err = models.DnsOfNodes(nodeIds); err != nil {
+			break
+		}
+		if searchVendor != "" {
+			q = q.Where("vendor = ?", searchVendor)
+		}
+		if searchType != "" {
+			q = q.Where("type = ?", searchType)
+		}
+		if searchKeyword != "" {
+			q = q.Where(dnsKeyword(searchKeyword))
+		}
+		resp, err = pageResources(q, "updated_at desc, id", offset, limit, &[]*models.ResourceDns{})
+	}
+	if err != nil {
+		sc.Logger.Error("查询节点资源错误", zap.String("树节点", nodeId), zap.String("类型", resourceType), zap.Error(err))
+		common.FailWithMessage(err.Error(), c)
+		return
 	}
 	common.OkWithDetailed(resp, "ok", c)
+}
+
+// pageResources 统计总数并取一页，dest 是切片指针
+func pageResources(q *gorm.DB, order string, offset, limit int, dest interface{}) (resp ResponseResourceCommon, err error) {
+	var total int64
+	q = q.Session(&gorm.Session{})
+	if err = q.Count(&total).Error; err != nil {
+		return
+	}
+	if err = q.Order(order).Offset(offset).Limit(limit).Find(dest).Error; err != nil {
+		return
+	}
+	return ResponseResourceCommon{Total: int(total), Items: dest}, nil
 }

@@ -93,12 +93,6 @@ func GetResourceELbAll() (re []*ResourceElb, err error) {
 	return
 }
 
-func GetResourceLbByIdsWithLimitOffset(ids []int, limit, offset int) (objs []*ResourceElb, err error) {
-	err = Db.Where("id in ?", ids).Limit(limit).Offset(offset).Find(&objs).Error
-	return
-
-}
-
 func GetResourceELBById(id string) (*ResourceElb, error) {
 	var dbResourceLb ResourceElb
 
@@ -176,6 +170,17 @@ func (obj *ResourceElb) CloudInfo() ResourceCommon {
 		info.ZoneId = parts[3]
 	}
 	return info
+}
+
+// LbTypeAliases 同一种负载均衡在各云厂商的叫法，小写
+func LbTypeAliases(t string) []string {
+	aliases := []string{NormalizeLbType(t)}
+	for _, name := range []string{"application", "network", "classic"} {
+		if NormalizeLbType(name) == aliases[0] {
+			aliases = append(aliases, name)
+		}
+	}
+	return aliases
 }
 
 // NormalizeLbType 统一各云厂商的负载均衡类型名，AWS 用的是 application/network

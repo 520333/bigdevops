@@ -156,7 +156,7 @@ func TestStreeCycleAndTitle(t *testing.T) {
 	if err := a.GetFullNodePath(); err == nil {
 		t.Error("成环时应返回错误")
 	}
-	if nodes, _ := models.GetAllLeafNodes(int(root.ID)); len(nodes) != 2 {
+	if nodes, _ := models.GetSubtreeNodeIds(root.ID); len(nodes) != 3 {
 		t.Errorf("成环时应得到 2 个下级节点，得到 %d", len(nodes))
 	}
 }
@@ -193,7 +193,7 @@ func TestStreeDnsPerNode(t *testing.T) {
 		}
 	}
 	n, _ := models.GetStreeNodeById(int(root.ID))
-	if n.BindDnsData(); n.DnsNum != 2 {
+	if n.FillFrontAllData(); n.DnsNum != 2 {
 		t.Errorf("上级节点统计到 %d 条域名，应为 2", n.DnsNum)
 	}
 }

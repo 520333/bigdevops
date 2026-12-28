@@ -77,20 +77,9 @@ func (obj *StreeNode) UpdateOne() error {
 	return Db.Updates(obj).Error
 }
 
+// FillFrontAllData 填充单个节点，多个节点用 FillStreeNodes
 func (obj *StreeNode) FillFrontAllData() {
-	obj.Key = obj.ID
-	obj.GetFullNodePath()
-	obj.FillFrontResource()
-	//obj.SetEcsNum()
-	obj.BindEcsData()
-	obj.BindElbData()
-	obj.BindRdsData()
-	obj.BindDnsData()
-}
-
-func (obj *StreeNode) SetEcsNum() {
-	num, _ := obj.GetBindEcsNum()
-	obj.EcsNum = num
+	_ = FillStreeNodes([]*StreeNode{obj})
 }
 
 func (obj *StreeNode) FillFrontResource() {
@@ -109,8 +98,8 @@ func (obj *StreeNode) GetFullNodePath() error {
 			return fmt.Errorf("节点 %d 的上级关系成环", obj.ID)
 		}
 		visited[node.Pid] = true
-		father, err := GetStreeNodeById(int(node.Pid))
-		if err != nil {
+		father := &StreeNode{}
+		if err := Db.Select("id", "pid", "title").Where("id = ?", node.Pid).First(father).Error; err != nil {
 			return err
 		}
 		fatherTitles = append(fatherTitles, father.Title)
@@ -135,39 +124,6 @@ func (obj *StreeNode) GetFullNodePath() error {
 
 	obj.NodePath = nodePath
 	return nil
-}
-
-// GetAllLeafNodes 获取所有子孙节点（为了不改动其他地方的名字，方法名保持不变，但逻辑改为获取所有节点）
-func GetAllLeafNodes(pid int) (objs []*StreeNode, err error) {
-	return getDescendants(pid, map[uint]bool{uint(pid): true})
-}
-
-// getDescendants visited 记录已经走过的节点，父子关系成环时不会无限递归
-func getDescendants(pid int, visited map[uint]bool) (objs []*StreeNode, err error) {
-	children, err := GetStreeNodesByPId(pid)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, child := range children {
-		if visited[child.ID] {
-			continue
-		}
-		visited[child.ID] = true
-		// 无论它是目录还是叶子，先把自己装入结果集
-		objs = append(objs, child)
-
-		// 如果不是叶子，说明下面可能还有子节点，继续往下掏
-		if !child.IsLeaf {
-			leaves, err := getDescendants(int(child.ID), visited)
-			if err != nil {
-				return nil, err
-			}
-			objs = append(objs, leaves...)
-		}
-	}
-
-	return objs, nil
 }
 
 // ClearProtected 清掉请求里不允许直接写入的关联数据。负责人用 ops_admin_users 传，资源走绑定接口
@@ -249,48 +205,13 @@ func diskSizeGB(disk string) int {
 	return size
 }
 
-func (obj *StreeNode) GetBindEcsNum() (allNum int, err error) {
-	allNodes := []*StreeNode{obj}
-	childrens, err := GetAllLeafNodes(int(obj.ID))
-	if err != nil {
-		return
-	}
-
-	allResourceIdsMap := map[uint]struct{}{}
-	if childrens != nil {
-		allNodes = append(allNodes, childrens...)
-	}
-	for _, node := range allNodes {
-		node := node
-		if node.BindEcss == nil {
-			continue
-		}
-		for _, obj := range node.BindEcss {
-			obj := obj
-			allResourceIdsMap[obj.ID] = struct{}{}
-		}
-
-	}
-	return len(allResourceIdsMap), nil
-}
-
-// BindEcsData 填充统计数据
-func (obj *StreeNode) BindEcsData() {
+// fillEcsStats 填充主机统计。allNodes 是节点自己和所有下级节点，下同
+func (obj *StreeNode) fillEcsStats(allNodes []*StreeNode) {
+	obj.EcsCpuTotal, obj.EcsMemoryTotal, obj.EcsDiskTotal = 0, 0, 0 // 下面是累加，重复调用时不能翻倍
 	allNum := 0
 	groupByVendor := make(map[string]int)
 	groupByZoneId := make(map[string]int)
 	groupByOSName := make(map[string]int)
-
-	allNodes := []*StreeNode{obj}
-
-	childrens, err := GetAllLeafNodes(int(obj.ID))
-	if err != nil {
-		return
-	}
-
-	if childrens != nil {
-		allNodes = append(allNodes, childrens...)
-	}
 
 	allResourceIdsMap := map[uint]struct{}{}
 
@@ -371,22 +292,11 @@ func (obj *StreeNode) BindEcsData() {
 	return
 }
 
-func (obj *StreeNode) BindElbData() {
+func (obj *StreeNode) fillElbStats(allNodes []*StreeNode) {
 	allNum := 0
 	groupByVendor := make(map[string]int)
 	groupByLoadBalancerType := make(map[string]int)
 	groupByZoneId := make(map[string]int)
-
-	allNodes := []*StreeNode{obj}
-
-	childrens, err := GetAllLeafNodes(int(obj.ID))
-	if err != nil {
-		return
-	}
-
-	if childrens != nil {
-		allNodes = append(allNodes, childrens...)
-	}
 
 	allResourceIdsMap := map[uint]struct{}{}
 
@@ -458,21 +368,10 @@ func (obj *StreeNode) BindElbData() {
 	return
 }
 
-func (obj *StreeNode) BindRdsData() {
+func (obj *StreeNode) fillRdsStats(allNodes []*StreeNode) {
 	allNum := 0
 	groupByVendor := make(map[string]int)
 	groupByEngine := make(map[string]int)
-
-	allNodes := []*StreeNode{obj}
-
-	childrens, err := GetAllLeafNodes(int(obj.ID))
-	if err != nil {
-		return
-	}
-
-	if childrens != nil {
-		allNodes = append(allNodes, childrens...)
-	}
 
 	allResourceIdsMap := map[uint]struct{}{}
 
@@ -523,20 +422,7 @@ func (obj *StreeNode) BindRdsData() {
 	return
 }
 
-func (obj *StreeNode) BindDnsData() {
-	allNodes := []*StreeNode{obj}
-
-	childrens, err := GetAllLeafNodes(int(obj.ID))
-	if err == nil && childrens != nil {
-		allNodes = append(allNodes, childrens...)
-	}
-
-	var dnsList []ResourceDns
-	dnsIds, ecsIds, elbIds := DnsSources(allNodes)
-	if len(dnsIds) > 0 || len(ecsIds) > 0 || len(elbIds) > 0 {
-		Db.Where("id IN ? OR ecs_instance_id IN ? OR associated_instance_id IN ?", dnsIds, ecsIds, elbIds).Find(&dnsList)
-	}
-
+func (obj *StreeNode) fillDnsStats(dnsList []*ResourceDns) {
 	obj.DnsNum = len(dnsList)
 	if obj.DnsNum == 0 {
 		return

@@ -7,6 +7,7 @@ import (
 	"bigdevops/src/pbms"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,11 +112,16 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 
 	// 普通自建设备 (self) 或全新设备的数据组装
 	dbEcs.InstanceId = instanceId
-	dbEcs.InstanceName = in.GetHostname()
+	// 名称和主机名不同，说明是手动录入时填的，保留
+	if dbEcs.InstanceName == "" || dbEcs.InstanceName == dbEcs.HostName {
+		dbEcs.InstanceName = in.GetHostname()
+	}
 	dbEcs.HostName = in.GetHostname()
 	dbEcs.OSType = in.GetOsType()
 	dbEcs.OSName = in.GetOsName()
-	dbEcs.Env = in.GetEnv()
+	if env := in.GetEnv(); env != "" {
+		dbEcs.Env = env
+	}
 	dbEcs.VmType = 2
 	dbEcs.Vendor = "self"
 	dbEcs.Cpu = int(in.GetCpu())
@@ -125,7 +131,10 @@ func (s *InfoReportServer) AgentInfoReport(ctx context.Context, in *pbms.AgentIn
 
 	// 初始化切片
 	dbEcs.DiskIds = agentDisk(in.GetDisk())
-	dbEcs.PrivateIpAddress = models.StringArray{in.GetIp()}
+	// 手动录入时可能填了多个 IP，已经包含上报的 IP 时不改
+	if !slices.Contains(dbEcs.PrivateIpAddress, agentIp) {
+		dbEcs.PrivateIpAddress = models.StringArray{agentIp}
+	}
 
 	if isNewRecord {
 		dbEcs.SecurityGroupIds = models.StringArray{}

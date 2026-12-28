@@ -189,7 +189,7 @@ func streeNodeOpsAdminPermissionCheck(node *models.StreeNode, c *gin.Context) (b
 		if pass {
 			break
 		}
-		father, _ := models.GetStreeNodeById(int(node.Pid))
+		father, _ := models.GetStreeNodeWithAdmins(node.Pid)
 		//if err != nil {
 		//	return false, err
 		//}
@@ -353,23 +353,16 @@ func getLeafStreeNodes(c *gin.Context) {
 		common.ReqBadFailWithMessage(fmt.Sprintf("去数据库中拿所有的叶子节点错误：%v", err.Error()), c)
 		return
 	}
+	if err := models.FillStreeNodes(topNodes); err != nil {
+		sc.Logger.Error("统计叶子节点资源错误", zap.Error(err))
+		common.FailWithMessage(err.Error(), c)
+		return
+	}
 	leafNodes := []*models.StreeNode{}
 	for _, node := range topNodes {
-		node := node
-		node.FillFrontAllData()
-		if node.BindEcss == nil || len(node.BindEcss) == 0 {
-			continue
+		if len(node.BindEcss) > 0 {
+			leafNodes = append(leafNodes, node)
 		}
-		leafNodes = append(leafNodes, node)
-	}
-
-	for _, node := range topNodes {
-		node := node
-		node.FillFrontAllData()
-		//for _, user := range node.OpsAdmins {
-		//	user := user
-		//	node.OpsAdminUsers = append(node.OpsAdminUsers, user.Username)
-		//}
 	}
 	common.OkWithDetailed(leafNodes, "ok", c)
 }
@@ -391,9 +384,12 @@ func getTopStreeNodes(c *gin.Context) {
 		return
 	}
 
+	if err := models.FillStreeNodes(topNodes); err != nil {
+		sc.Logger.Error("统计节点资源错误", zap.Error(err))
+		common.FailWithMessage(err.Error(), c)
+		return
+	}
 	for _, node := range topNodes {
-		node := node
-		node.FillFrontAllData()
 
 		for _, user := range node.OpsAdmins {
 			user := user
@@ -423,9 +419,12 @@ func getChildrenStreeNodes(c *gin.Context) {
 		common.ReqBadFailWithMessage(err.Error(), c)
 		return
 	}
+	if err := models.FillStreeNodes(childrens); err != nil {
+		sc.Logger.Error("统计节点资源错误", zap.Error(err))
+		common.FailWithMessage(err.Error(), c)
+		return
+	}
 	for _, node := range childrens {
-		node := node
-		node.FillFrontAllData()
 		for _, user := range node.OpsAdmins {
 			user := user
 			node.OpsAdminUsers = append(node.OpsAdminUsers, user.Username)

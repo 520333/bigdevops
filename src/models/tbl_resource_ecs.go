@@ -229,12 +229,17 @@ func GetResourceEcsBySnOrIP(sn string, ip string) (*ResourceEcs, error) {
 // AgentOfflineAfter 超过这个时间没有心跳就算离线。Agent 每 5 分钟上报一次，多留 1 分钟
 const AgentOfflineAfter = 6 * time.Minute
 
+// EcsStatusUnknown 手动录入、没有装 Agent 的自建机，不知道是否在线
+const EcsStatusUnknown = "Unknown"
+
 func (obj *ResourceEcs) FillFrontAllData() {
 	// 针对自建/Agent上报机器(vendor == "self")动态计算实时在线/离线状态
 	// Agent端上报频率为 300 秒(5分钟)，给予定时缓冲 60 秒(共360秒/6分钟)，超过 6 分钟未收到心跳则判定为已停止/离线
 	if obj.Vendor == "self" {
 		if obj.LastHeartbeatTime != nil && time.Since(*obj.LastHeartbeatTime) <= AgentOfflineAfter {
 			obj.Status = "Running"
+		} else if obj.LastHeartbeatTime == nil {
+			obj.Status = EcsStatusUnknown
 		} else {
 			obj.Status = "Stopped"
 		}

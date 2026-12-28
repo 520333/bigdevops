@@ -29,6 +29,9 @@ func getResourceEcsUnbindList(c *gin.Context) {
 		return
 	}
 
+	for _, ecs := range allEcs {
+		ecs.FillFrontAllData()
+	}
 	// 与 ELB/RDS/DNS 一致返回全部，一台主机可以绑定多个节点。已绑定的由前端按 bind_nodes 标记和筛选
 	common.OkWithDetailed(allEcs, "ok", c)
 }
@@ -193,37 +196,20 @@ func getStreeNodeEcsList(c *gin.Context) {
 	sc := c.MustGet(common.GIN_CTX_CONFIG_CONFIG).(*config.ServerConfig)
 	id, _ := strconv.Atoi(c.Param("id"))
 
-	// 1. 查找当前节点
-	node, err := models.GetStreeNodeById(id)
+	nodeIds, err := models.GetSubtreeNodeIds(uint(id))
 	if err != nil {
 		sc.Logger.Error("根据id找树节点错误", zap.Error(err))
 		common.FailWithMessage(err.Error(), c)
 		return
 	}
-
-	// 2. 收集当前节点以及递归获取所有子孙节点
-	allNodes := []*models.StreeNode{node}
-	children, err := models.GetAllLeafNodes(int(node.ID))
-	if err == nil && children != nil {
-		allNodes = append(allNodes, children...)
-	}
-
-	// 3. 对所有绑定的 ECS 资源进行去重过滤
-	allEcsMap := map[uint]*models.ResourceEcs{}
-	for _, n := range allNodes {
-		if n.BindEcss == nil {
-			continue
-		}
-		for _, ecs := range n.BindEcss {
-			allEcsMap[ecs.ID] = ecs
-		}
-	}
-
-	// 4. 装载成切片返回
 	ecsList := []*models.ResourceEcs{}
-	for _, ecs := range allEcsMap {
+	if err := models.EcsOfNodes(nodeIds).Order("id").Find(&ecsList).Error; err != nil {
+		sc.Logger.Error("查询节点主机错误", zap.Error(err))
+		common.FailWithMessage(err.Error(), c)
+		return
+	}
+	for _, ecs := range ecsList {
 		ecs.FillFrontAllData()
-		ecsList = append(ecsList, ecs)
 	}
 
 	common.OkWithDetailed(ecsList, "ok", c)
@@ -250,49 +236,24 @@ func getResourceEcsList(c *gin.Context) {
 		offset = (currentPage - 1) * limit
 	}
 
-	objs, err := models.GetResourceEcsAll()
+	q := models.Db.Model(&models.ResourceEcs{})
+	if searchInstance != "" {
+		q = q.Where("instance_name = ?", searchInstance)
+	}
+	objs := []*models.ResourceEcs{}
+	resp, err := pageResources(q, "id", offset, limit, &objs)
 	if err != nil {
-		sc.Logger.Error("去数据库中拿所有的机器执行错误", zap.Error(err))
-		common.ReqBadFailWithMessage(fmt.Sprintf("去数据库中拿所有的机器执行错误：%v", err.Error()), c)
+		sc.Logger.Error("查询主机列表错误", zap.Error(err))
+		common.ReqBadFailWithMessage(fmt.Sprintf("查询主机列表错误：%v", err.Error()), c)
 		return
 	}
-	allIds := []int{}
-
 	for _, obj := range objs {
-		obj := obj
-		if searchInstance != "" && obj.InstanceName != searchInstance {
-			continue
-		}
-		obj.FillFrontAllData()
-
-		allIds = append(allIds, int(obj.ID))
-	}
-
-	// 如果过滤后没有数据，直接返回空列表
-	if len(allIds) == 0 {
-		common.OkWithDetailed(gin.H{
-			"items": []models.ResourceEcs{},
-			"total": 0,
-		}, "ok", c)
-		return
-	}
-
-	// 根据过滤后的 ID 进行分页查询
-	pagedObjs, err := models.GetResourceEcsByIdsWithLimitOffset(allIds, limit, offset)
-	if err != nil {
-		sc.Logger.Error("limit-offset 去数据库中拿所有的采集池执行错误", zap.Error(err))
-		common.ReqBadFailWithMessage(fmt.Sprintf("去数据库中拿所有的采集池执行错误：%v", err.Error()), c)
-		return
-	}
-
-	// 🚀 修复 2：分页查出来的新对象，必须再次遍历填充一次虚拟字段，否则响应里还是空的！
-	for _, obj := range pagedObjs {
 		obj.FillFrontAllData()
 	}
 
 	common.OkWithDetailed(gin.H{
-		"items": pagedObjs,
-		"total": len(allIds),
+		"items": objs,
+		"total": resp.Total,
 	}, "ok", c)
 }
 

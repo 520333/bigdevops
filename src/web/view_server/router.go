@@ -153,6 +153,10 @@ func ConfigRouter(r *gin.Engine) {
 		sTreeApiGroup.GET("/getResourceEcsUnbindList", getResourceEcsUnbindList)
 		sTreeApiGroup.GET("/getResourceEcsList", getResourceEcsList)
 		sTreeApiGroup.GET("/getEcsForSelect", getEcsForSelect)
+		// 自建机
+		sTreeApiGroup.POST("/createSelfHosts", createSelfHosts)
+		sTreeApiGroup.POST("/updateSelfHost", updateSelfHost)
+		sTreeApiGroup.POST("/deleteSelfHosts", deleteSelfHosts)
 		// ELB
 		sTreeApiGroup.GET("/getResourceElbUnbindList", getResourceElbUnbindList)
 		sTreeApiGroup.POST("/bindElbToStreeNode", bindElbToStreeNode)

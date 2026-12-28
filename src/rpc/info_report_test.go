@@ -56,7 +56,7 @@ func TestAgentInfoReport(t *testing.T) {
 	db.Create(old)
 	old.UpdateBindNodes([]*models.StreeNode{node})
 	n, _ := models.GetStreeNodeById(int(node.ID))
-	if n.BindEcsData(); n.EcsDiskTotal != 200 {
+	if n.FillFrontAllData(); n.EcsDiskTotal != 200 {
 		t.Errorf("磁盘合计 %d，应为 200", n.EcsDiskTotal)
 	}
 
@@ -79,5 +79,18 @@ func TestAgentInfoReport(t *testing.T) {
 	}
 	if report("sn-new", "10.9.9.9") != "success" {
 		t.Error("更新后应能正常上报")
+	}
+
+	// 手动录入的机器装上 Agent 后，按 IP 认领，保留名称、其他 IP、说明和环境
+	manual := &models.ResourceEcs{InstanceId: "manual-1", InstanceName: "支付库", Description: "说明", PrivateIpAddress: models.StringArray{"10.8.0.1", "10.8.0.2"}}
+	manual.Vendor, manual.Hash, manual.Env = "self", "m", "prod"
+	db.Create(manual)
+	manual.UpdateBindNodes([]*models.StreeNode{node})
+	report("sn-m", "10.8.0.2")
+	report("sn-m", "10.8.0.2")
+	m := get(manual.ID)
+	if m.InstanceId != "sn-m" || m.HostName != "h-sn-m" || m.InstanceName != "支付库" || len(m.PrivateIpAddress) != 2 ||
+		m.Description != "说明" || m.Env != "prod" || m.LastHeartbeatTime == nil || len(m.BindNodes) != 1 {
+		t.Errorf("认领手动录入的机器后数据不对：%+v", m)
 	}
 }
